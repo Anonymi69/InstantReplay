@@ -13,7 +13,6 @@ using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Microsoft.VisualBasic.FileIO;
 using InstantReplay.Models;
 using InstantReplay.Services;
 
@@ -404,8 +403,11 @@ public sealed class ReplayLibrary
     {
         try
         {
-            await Task.Run(() => FileSystem.DeleteDirectory(item.FolderPath,
-                UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin));
+            await Task.Run(() =>
+            {
+                if (Directory.Exists(item.FolderPath))
+                    Directory.Delete(item.FolderPath, recursive: true);
+            });
             try { File.Delete(item.ThumbPath); } catch { }
             try { File.Delete(MetaCachePathFor(item.ThumbPath)); } catch { }
             Items.Remove(item);

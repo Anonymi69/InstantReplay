@@ -22,14 +22,6 @@ public partial class App : Application
 
     public App()
     {
-        try
-        {
-            string webViewData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "InstantReplay", "WebView2");
-            System.IO.Directory.CreateDirectory(webViewData);
-            Environment.SetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER", webViewData);
-        }
-        catch { }
-
         DispatcherUnhandledException += (_, e) =>
         {
             Logger.Error($"Unhandled exception: {e.Exception}", e.Exception);

@@ -17,11 +17,11 @@ https://github.com/ghostneverdies/InstantReplay
 THIRD-PARTY COMPONENTS
 ----------------------
 
-The application uses the Windows App SDK / WinUI runtime, .NET, WebView2 and
-MinHook. Video and audio encoding, muxing and MP4 output are performed by
-Windows Media Foundation, which is part of Windows and is not redistributed
-with the application. Each component remains subject to its own upstream
-license and notices.
+The application uses WPF-UI, .NET and System.Text.Json. Video and audio
+encoding, muxing and MP4 output are performed by ScreenRecorderLib and Windows
+Media Foundation, which is part of Windows and is not redistributed with the
+application. Each component remains subject to its own upstream license and
+notices.
 
 INSTALLATION AND PRIVACY
 ------------------------

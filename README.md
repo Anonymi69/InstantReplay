@@ -37,7 +37,6 @@
 
 - Windows 10 version 2004 (build 19041) or later, x64
 - .NET Framework 4.8 (included with Windows 10 version 1903 and later)
-- [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (required for both inline and fullscreen playback)
 
 ## Install
 
@@ -50,8 +49,8 @@ Program Files\Instant Replay\
    ├─ InstantReplay.exe
    ├─ Uninstall.exe
    ├─ ScreenRecorderLib.dll
-   ├─ assets\  mediaplayer\
-   └─ WPF-UI / WebView2 / System.Text.Json assemblies
+   ├─ assets\
+   └─ WPF-UI / System.Text.Json assemblies
 ```
 
 The uninstall entry in Settings > Apps points at `ship\Uninstall.exe`; it removes the launcher, the `ship` folder and the registry entries, and can optionally delete recordings.
@@ -81,7 +80,7 @@ The publish output is the normal .NET Framework layout:
 ```
 InstantReplay.exe, InstantReplay.exe.config, *.dll
 ScreenRecorderLib.dll
-assets\  mediaplayer\
+assets\
 ```
 
 This is the publish layout. The installer keeps it intact but nests it under `ship\` in the install root, which is why the app still finds every file relative to its own executable. The portable ZIP keeps the flat layout.
@@ -96,7 +95,7 @@ The source tree is grouped by responsibility, and small related types share one 
 | `InstantReplay.Services` | Windows integration (`WindowsTheme` + `StartupManager`), updates, update install, audio device watching and window detection |
 | `installer` | NSIS script, license terms and installer assets |
 
-This creates `installer\InstantReplaySetup.exe`. The installer does not install .NET or WebView2 automatically.
+This creates `installer\InstantReplaySetup.exe`. The installer does not install .NET automatically.
 
 ## Releases
 
@@ -123,13 +122,13 @@ Both files are also uploaded as workflow artifacts.
 
 Only one app instance owns the replay engine. Additional launches signal the running window and exit before creating another capture session. Startup handles rapid repeated launches and recovers an abandoned instance lock after a crash.
 
+Clicking a gallery card opens a separate WPF player window owned by the main window. Only one replay can be open at a time; opening another closes the existing player first. Deleting the replay that is currently playing closes that window and releases the video file before permanently removing it from disk.
+
 Gallery thumbnails are cached in `%TEMP%\thumbnails`. If Windows cannot supply a thumbnail, the app extracts a frame directly from the replay; unreadable cached thumbnails are regenerated.
 
 Replay saves copy a keyframe-aligned suffix of the fragmented-MP4 buffer without re-encoding. The save runs on a background task, so the hotkey and UI stay responsive. Clips begin at the first keyframe at or after the requested point; if none is available, the engine falls back to the earliest keyframe rather than producing an undecodable file.
 
 ## Settings
-
-The app checks for the WebView2 Runtime at startup. If it is missing, a persistent warning above the application pages links to Microsoft's download page. It has its own layout row and does not cover page content; it is hidden when WebView2 is installed. Capture and replay saving use ScreenRecorderLib independently of WebView2.
 
 The scrollable Settings page puts replay target, video quality, audio and storage first. Encoder, capture method and logging are grouped under Advanced. Changes to recording settings take effect when applied, which restarts an active buffer. Returning to a page resets its scroll position.
 

@@ -1,11 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,7 +15,6 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Microsoft.Web.WebView2.Core;
 using InstantReplay.Core;
 using InstantReplay.GUI.Helpers;
 using InstantReplay.GUI.Shell;
@@ -28,7 +25,6 @@ using Color = System.Windows.Media.Color;
 using FontIcon = Wpf.Ui.Controls.FontIcon;
 using InfoBarSeverity = Wpf.Ui.Controls.InfoBarSeverity;
 using ToggleSwitch = Wpf.Ui.Controls.ToggleSwitch;
-using WebView2 = Microsoft.Web.WebView2.Wpf.WebView2;
 
 namespace InstantReplay.GUI;
 
@@ -227,19 +223,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private ReplayLibrary _library = null!;
     private DispatcherTimer? _infoBarTimer;
-    private ReplayItem? _viewerItem;
     private bool _galleryRefreshing;
     private bool _galleryRefreshAgain;
 
-    private PlayerFullScreenWindow? _fsWindow;
-    private WebView2? _inlinePlayer;
-    private double _playerTime;
-    private bool _playerPlaying = true;
-    private double _playerVolume = 1;
-    private bool _playerMuted;
-    private bool _switchingPlayer;
-    private int _viewerGeneration;
-    private double _playerAspect = 16.0 / 9.0;
+    private ReplayPlayerWindow? _replayPlayer;
+    private int _replayPlayerGeneration;
 
     private ScrollViewer? _galleryScroll;
     private bool _galleryDirty;
@@ -312,7 +300,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _settings = Settings.Load();
         _settings.DarkMode = WindowsTheme.IsSystemDarkMode();
         Logger.Init(_settings.DebugLogging);
-        UpdateWebView2Requirement();
         _baseline = CapturePending();
 
         _tempDir = Path.Combine(Path.GetTempPath(), "instant replay");
@@ -362,7 +349,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
         Closed += (_, _) =>
         {
-            if (_fsWindow != null) { var fs = _fsWindow; _fsWindow = null; try { fs.Shutdown(); } catch { } }
+            var player = _replayPlayer;
+            _replayPlayer = null;
+            if (player != null) { try { player.Close(); } catch { } }
         };
 
         _dq.TryEnqueue(() =>
@@ -455,37 +444,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private static void OpenUrl(string url)
     {
         Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-    }
-
-    private void UpdateWebView2Requirement()
-    {
-        bool installed;
-        try
-        {
-            string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
-            installed = !string.IsNullOrWhiteSpace(version);
-            if (installed) Logger.Info($"WebView2 Runtime available: {version}");
-        }
-        catch (Exception ex)
-        {
-            installed = false;
-            Logger.Warn($"WebView2 Runtime unavailable: {ex.Message}");
-        }
-        WebViewRequirementBar.IsOpen = !installed;
-        WebViewRequirementBar.Visibility = installed ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    private void DownloadWebView2Button_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            OpenUrl("https://developer.microsoft.com/en-us/microsoft-edge/webview2/");
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"Could not open the WebView2 download page: {ex.Message}");
-            ShowInfoBar(InfoBarSeverity.Error, "Couldn't open download page", "Open Microsoft's WebView2 page in your browser to install the Runtime.");
-        }
     }
 
     private void GitHubTitleButton_Click(object sender, RoutedEventArgs e)
@@ -788,12 +746,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             : ReferenceEquals(item, NavGalleryItem) ? GalleryPage
             : HomePage;
 
-        if (ReferenceEquals(item, NavGalleryItem) && ReferenceEquals(_currentPage, ViewerPage))
-        {
-            CloseViewer();
-            return;
-        }
-
         if (ReferenceEquals(target, GamesPage) && _dirty) await SaveChangesAsync();
         if (ReferenceEquals(target, GamesPage)) RefreshGamesPage();
         if (ReferenceEquals(target, UpdatesPage)) { HideUpdatesBadge(); RefreshUpdatesPage(); }
@@ -806,7 +758,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             ReferenceEquals(page, UpdatesPage) ? NavUpdatesItem
             : ReferenceEquals(page, SettingsPage) ? NavSettingsItem
             : ReferenceEquals(page, GamesPage) ? NavGamesItem
-            : ReferenceEquals(page, GalleryPage) || ReferenceEquals(page, ViewerPage) ? NavGalleryItem
+            : ReferenceEquals(page, GalleryPage) ? NavGalleryItem
             : NavHomeItem;
         SelectNav(nav);
     }
@@ -828,7 +780,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         ReferenceEquals(page, UpdatesPage) ? 4
         : ReferenceEquals(page, SettingsPage) ? 3
         : ReferenceEquals(page, GamesPage) ? 2
-        : ReferenceEquals(page, GalleryPage) || ReferenceEquals(page, ViewerPage) ? 1
+        : ReferenceEquals(page, GalleryPage) ? 1
         : 0;
 
     private void ResetPageScroll(FrameworkElement page)
@@ -928,11 +880,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
         Logger.Info($"NavigateTo: {newPage.Name}");
 
-        if (ReferenceEquals(oldPage, ViewerPage))
-        {
-            StopViewerPlayback();
-        }
-
         Canvas.SetZIndex(newPage, 1);
         if (oldPage != null) Canvas.SetZIndex(oldPage, 0);
 
@@ -946,8 +893,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (!fadeOnly) PlayPageEntrance(newPage);
         if (ReferenceEquals(newPage, GalleryPage)) RefreshGalleryIfStale();
 
-        if (ReferenceEquals(newPage, ViewerPage)) FitViewerWindowToAspect();
-        else FitWindowToPage(newPage);
+        FitWindowToPage(newPage);
 
         TransitionOut(oldPage);
     }
@@ -989,57 +935,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             catch (Exception ex)
             {
                 Logger.Warn($"FitWindowToPage failed: {ex.Message}");
-            }
-        });
-    }
-
-    private void FitViewerWindowToAspect()
-    {
-        _dq.TryEnqueue(() =>
-        {
-            try
-            {
-                Rect work = GetWorkAreaDips();
-                double maxClientW = Math.Min(DefaultWindowWidthDips, work.Width * 0.94);
-                double maxClientH = Math.Min(DefaultWindowHeightDips, work.Height * 0.94);
-
-                double clientW = ActualWidth, clientH = ActualHeight;
-                double chromeW = clientW - PlayerViewport.ActualWidth;
-                double chromeH = clientH - PlayerViewport.ActualHeight;
-                if (chromeW < 160 || chromeH < 80)
-                {
-                    chromeW = 260;
-                    chromeH = 104;
-                }
-
-                double availW = Math.Max(320, maxClientW - chromeW);
-                double availH = Math.Max(240, maxClientH - chromeH);
-                double aspect = _playerAspect > 0 ? _playerAspect : 16.0 / 9.0;
-
-                double viewportW = Math.Min(availW, availH * aspect);
-                double viewportH = viewportW / aspect;
-                if (viewportH > availH)
-                {
-                    viewportH = availH;
-                    viewportW = viewportH * aspect;
-                }
-
-                double w = Math.Round(Math.Min(maxClientW, viewportW + chromeW));
-                double h = Math.Round(Math.Min(maxClientH, viewportH + chromeH));
-                w = Compat.Clamp(w, Math.Min(480, maxClientW), maxClientW);
-                h = Compat.Clamp(h, Math.Min(360, maxClientH), maxClientH);
-
-                if (Math.Abs(clientW - w) > 1 || Math.Abs(clientH - h) > 1)
-                {
-                    Width = w;
-                    Height = h;
-                }
-
-                CenterOnWorkArea(work);
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn($"FitViewerWindowToAspect failed: {ex.Message}");
             }
         });
     }
@@ -1298,7 +1193,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         if (GalleryGrid.SelectedItem is not ReplayItem item) return;
         GalleryGrid.SelectedItem = null;
-        OpenViewer(item);
+        OpenReplayPlayer(item);
     }
 
     private void CardRoot_Loaded(object sender, RoutedEventArgs e)
@@ -1337,268 +1232,65 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _cardMenu.IsOpen = true;
     }
 
-    private void PopulateViewer(ReplayItem item)
+    private async void OpenReplayPlayer(ReplayItem item)
     {
-        ViewerPoster.Source = item.Thumbnail;
-        ViewerPoster.Visibility = Visibility.Visible;
-    }
-
-    private async void OpenViewer(ReplayItem item)
-    {
-        StopViewerPlayback();
-        _viewerItem = item;
-        _playerTime = 0;
-        _playerPlaying = true;
-        PopulateViewer(item);
-        NavigateTo(ViewerPage);
-        int generation = _viewerGeneration;
-        if (!item.MetadataLoaded) await _library.EnsureAsync(item);
-        if (generation != _viewerGeneration || !ReferenceEquals(_currentPage, ViewerPage)) return;
-        _playerAspect = item.VideoWidth > 0 && item.VideoHeight > 0 ? (double)item.VideoWidth / item.VideoHeight : 16.0 / 9.0;
-        UpdateInlinePlayerBounds();
-        FitViewerWindowToAspect();
-        await OpenInlinePlayerAsync(item, generation);
-    }
-
-    private async Task OpenInlinePlayerAsync(ReplayItem item, int generation)
-    {
-        WebView2? web = null;
-        try
+        int generation = ++_replayPlayerGeneration;
+        if (!File.Exists(item.VideoPath))
         {
-            if (!File.Exists(item.VideoPath)) throw new FileNotFoundException("The replay was moved or deleted.");
-            web = new WebView2 { DefaultBackgroundColor = System.Drawing.Color.Transparent };
-            _inlinePlayer = web;
-            InlinePlayerHost.Children.Add(web);
-            await PlayerWebViewShared.WaitForLoadedAsync(web, TimeSpan.FromSeconds(6));
-            await web.EnsureCoreWebView2Async();
-            if (generation != _viewerGeneration || !ReferenceEquals(web, _inlinePlayer)) return;
-            var core = web.CoreWebView2!;
-            core.Settings.IsZoomControlEnabled = false;
-            core.Settings.AreBrowserAcceleratorKeysEnabled = false;
-            core.WebMessageReceived += (_, e) =>
+            ShowInfoBar(InfoBarSeverity.Error, "Couldn't play replay",
+                "The video file could not be opened. It may have been moved or deleted.", "play");
+            return;
+        }
+
+        ReplayPlayerWindow? current = _replayPlayer;
+        if (current != null)
+        {
+            if (current.IsFor(item))
             {
-                if (ReferenceEquals(web, _inlinePlayer) && _fsWindow == null && !_switchingPlayer)
-                    HandlePlayerMessage(PlayerWebViewShared.ToPlainJson(e.WebMessageAsJson ?? ""), false);
-            };
-            core.NavigationCompleted += (_, e) =>
-            {
-                if (!ReferenceEquals(web, _inlinePlayer)) return;
-                if (e.IsSuccess) { ViewerPoster.Visibility = Visibility.Collapsed; SendAccentInline(); }
-                else ShowInfoBar(InfoBarSeverity.Error, "Couldn't play replay", "The player could not load this replay.", "play");
-            };
-            core.Navigate(BuildPlayerUrl(item.VideoPath, _playerTime, false));
-            web.Focus();
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Inline player failed", ex);
-            if (generation == _viewerGeneration)
-                ShowInfoBar(InfoBarSeverity.Error, "Couldn't play replay", "The replay or WebView2 player could not be opened.", "play");
-        }
-    }
-
-    private void PlayerViewport_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateInlinePlayerBounds();
-    private void UpdateInlinePlayerBounds()
-    {
-        if (PlayerViewport == null || PlayerCard == null || InlinePlayerHost == null) return;
-        double availableWidth = PlayerViewport.ActualWidth;
-        double availableHeight = PlayerViewport.ActualHeight;
-        if (availableWidth <= 0 || availableHeight <= 0 || _playerAspect <= 0) return;
-        double width = Math.Min(availableWidth, availableHeight * _playerAspect);
-        double height = width / _playerAspect;
-        PlayerCard.Width = width;
-        PlayerCard.Height = height;
-    }
-
-    private void SendAccentInline()
-    {
-        string? accent = GetAccentHex();
-        if (accent != null) SendScriptInline($"receiveCommand({{\"c\":\"accent\",\"v\":\"{accent}\"}})");
-    }
-    private void SendScriptInline(string script)
-    {
-        try { if (_inlinePlayer?.CoreWebView2 is { } core) _ = core.ExecuteScriptAsync(script); }
-        catch (Exception ex) { Logger.Warn($"Inline player command failed: {ex.Message}"); }
-    }
-    private void ReadPlayerState(JsonElement state)
-    {
-        if (state.TryGetProperty("width", out var width) && state.TryGetProperty("height", out var height)
-            && width.TryGetInt32(out int w) && height.TryGetInt32(out int h) && w > 0 && h > 0)
-        {
-            double aspect = (double)w / h;
-            if (Math.Abs(aspect - _playerAspect) > 0.001)
-            {
-                _playerAspect = aspect;
-                UpdateInlinePlayerBounds();
-                if (_fsWindow == null && ReferenceEquals(_currentPage, ViewerPage)) FitViewerWindowToAspect();
-            }
-        }
-        if (state.TryGetProperty("t", out var t) && t.TryGetDouble(out double seconds) && IsFiniteNumber(seconds)) _playerTime = Math.Max(seconds, 0);
-        if (state.TryGetProperty("playing", out var playing)) _playerPlaying = playing.ValueKind == JsonValueKind.True;
-        if (state.TryGetProperty("v", out var volume) && volume.TryGetDouble(out double value) && IsFiniteNumber(value)) _playerVolume = Compat.Clamp(value, 0, 1);
-        if (state.TryGetProperty("m", out var mute)) _playerMuted = mute.ValueKind == JsonValueKind.True;
-    }
-
-    private void ViewerBackButton_Click(object sender, RoutedEventArgs e)
-    {
-        CloseViewer();
-    }
-
-    private void CloseViewer()
-    {
-        StopViewerPlayback();
-        NavigateTo(GalleryPage, fadeOnly: true);
-    }
-
-    private void StopViewerPlayback()
-    {
-        _viewerGeneration++;
-        CloseFullscreenPlayer(resumeInline: false);
-        var web = _inlinePlayer;
-        _inlinePlayer = null;
-        if (web != null) { InlinePlayerHost.Children.Remove(web); try { web.Dispose(); } catch { } }
-    }
-
-    private async void ConfirmDeleteButton_Click(object sender, RoutedEventArgs e)
-    {
-        ReplayItem? item = _viewerItem;
-        if (item == null) return;
-
-        StopViewerPlayback();
-        await Task.Delay(250);
-
-        bool deleted = await _library.DeleteAsync(item);
-        if (deleted)
-        {
-            _viewerItem = null;
-            NavigateTo(GalleryPage, fadeOnly: true);
-            ShowInfoBar(InfoBarSeverity.Success, "Replay deleted", "The replay was moved to the Recycle Bin.", "delete");
-        }
-        else
-        {
-            ShowInfoBar(InfoBarSeverity.Error, "Couldn't delete replay",
-                "The replay is in use or can't be removed. Check the debug log for details.", "delete");
-        }
-    }
-
-
-    private async Task OpenFullscreenPlayerAsync(ReplayItem item)
-    {
-        if (_fsWindow != null) return;
-        try
-        {
-            if (!File.Exists(item.VideoPath))
-            {
-                ShowInfoBar(InfoBarSeverity.Error, "Couldn't play replay",
-                    "The video file could not be opened. It may have been moved or deleted.", "play");
+                try { current.Activate(); } catch { }
                 return;
             }
 
-            _switchingPlayer = true;
-            if (_inlinePlayer?.CoreWebView2 is { } inline)
-            {
-                string state = await inline.ExecuteScriptAsync("({t:v.currentTime,playing:!v.paused&&!v.ended,v:v.volume,m:v.muted})");
-                using var parsed = JsonDocument.Parse(state);
-                ReadPlayerState(parsed.RootElement);
-                await inline.ExecuteScriptAsync("v.pause()");
-            }
-            Logger.Info("OpenViewer: opening fullscreen player");
+            await CloseCurrentPlayerOnlyAsync();
+        }
 
-            var fs = new PlayerFullScreenWindow { ReturnBounds = GetPlayerScreenBounds };
-            fs.Closed += (_, _) =>
-            {
-                if (ReferenceEquals(_fsWindow, fs)) CloseFullscreenPlayer();
-            };
-            fs.NavigationCompleted += ok =>
-            {
-                if (ok) SendAccentFs();
-            };
-            _fsWindow = fs;
-            EnableWindow(_hwnd, false);
+        if (generation != _replayPlayerGeneration) return;
 
-            await fs.OpenAsync(BuildPlayerUrl(item.VideoPath, _playerTime, true), json => { if (ReferenceEquals(_fsWindow, fs)) HandlePlayerMessage(json, true); }, _hwnd, GetPlayerScreenBounds());
-            _switchingPlayer = false;
-            if (!fs.WebReady) CloseFullscreenPlayer();
+        try
+        {
+            var player = new ReplayPlayerWindow(this, item);
+            _replayPlayer = player;
+            player.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_replayPlayer, player)) _replayPlayer = null;
+            };
+            player.Show();
+            player.Open();
+            player.Activate();
         }
         catch (Exception ex)
         {
-            Logger.Error($"Opening fullscreen player failed: {ex.Message}", ex);
-            CloseFullscreenPlayer();
+            Logger.Error($"Opening replay player failed: {ex.Message}", ex);
+            await CloseReplayPlayerAsync();
+            ShowInfoBar(InfoBarSeverity.Error, "Couldn't play replay",
+                "The replay player could not be opened.", "play");
         }
-        finally { _switchingPlayer = false; }
     }
 
-    private void CloseFullscreenPlayer(bool resumeInline = true)
+    private async Task CloseCurrentPlayerOnlyAsync()
     {
-        var fs = _fsWindow;
-        if (fs == null) return;
-        _fsWindow = null;
-
-        try { EnableWindow(_hwnd, true); } catch { }
-        try { fs.Shutdown(); } catch { }
-        try { SetForegroundWindow(_hwnd); } catch { }
-        try { Activate(); } catch { }
-        if (resumeInline && _inlinePlayer != null && ReferenceEquals(_currentPage, ViewerPage))
-            SendScriptInline($"receiveCommand({{\"c\":\"restore\",\"t\":{_playerTime.ToString(CultureInfo.InvariantCulture)},\"playing\":{(_playerPlaying ? "true" : "false")},\"v\":{_playerVolume.ToString(CultureInfo.InvariantCulture)},\"m\":{(_playerMuted ? "true" : "false")} }})");
+        ReplayPlayerWindow? player = _replayPlayer;
+        if (player == null) return;
+        _replayPlayer = null;
+        await player.CloseAndWaitAsync();
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ScreenPoint { public int X, Y; }
-
-    [DllImport("user32.dll")]
-    private static extern bool ClientToScreen(IntPtr hWnd, ref ScreenPoint point);
-
-    private ScreenRect? GetPlayerScreenBounds()
+    private async Task CloseReplayPlayerAsync()
     {
-        try
-        {
-            if (_isHidden || !ReferenceEquals(_currentPage, ViewerPage) || !PlayerCard.IsLoaded) return null;
-            if (PlayerCard.ActualWidth < 2 || PlayerCard.ActualHeight < 2) return null;
-
-            double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
-            if (scale <= 0) scale = 1.0;
-            Point topLeft = PlayerCard.TransformToAncestor(this).Transform(new Point(0, 0));
-            var client = new ScreenPoint();
-            if (!ClientToScreen(_hwnd, ref client)) return null;
-
-            return new ScreenRect(
-                client.X + (int)Math.Round(topLeft.X * scale),
-                client.Y + (int)Math.Round(topLeft.Y * scale),
-                (int)Math.Round(PlayerCard.ActualWidth * scale),
-                (int)Math.Round(PlayerCard.ActualHeight * scale));
-        }
-        catch
-        {
-            return null;
-        }
+        _replayPlayerGeneration++;
+        await CloseCurrentPlayerOnlyAsync();
     }
 
-    private void SendScriptFs(string js) => _fsWindow?.SendScript(js);
-
-    private async Task DeleteReplayAsync(ReplayItem item)
-    {
-        if (_fsWindow != null)
-        {
-            var fs = _fsWindow;
-            _fsWindow = null;
-            try { fs.Shutdown(); } catch { }
-        }
-        try { Show(); } catch { }
-        try { SetForegroundWindow(_hwnd); } catch { }
-        try { Activate(); } catch { }
-        StopViewerPlayback();
-
-        bool deleted = await _library.DeleteAsync(item);
-        if (deleted)
-        {
-            ShowInfoBar(InfoBarSeverity.Success, "Replay deleted", "The replay was moved to the Recycle Bin.", "delete");
-        }
-        else
-        {
-            ShowInfoBar(InfoBarSeverity.Error, "Couldn't delete replay",
-                "The replay is in use or can't be removed.", "delete");
-        }
-    }
     private void CardOpenFolderButton_Click(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement element &&
@@ -1606,59 +1298,25 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             OpenContainingFolder(item.VideoPath);
     }
 
-    private void SendAccentFs()
+    private async Task DeleteReplayAsync(ReplayItem item)
     {
-        string? accent = GetAccentHex();
-        if (accent != null) SendScriptFs($"receiveCommand({{\"c\":\"accent\",\"v\":\"{accent}\"}})");
-    }
-
-    private static string? GetAccentHex()
-    {
-        try
+        ReplayPlayerWindow? player = _replayPlayer;
+        if (player != null && player.IsFor(item))
         {
-            if (Application.Current.Resources["AccentBrush"] is SolidColorBrush b)
-                return $"#{b.Color.R:X2}{b.Color.G:X2}{b.Color.B:X2}";
+            Logger.Info($"Closing replay player before deleting '{item.VideoPath}'");
+            await CloseReplayPlayerAsync();
         }
-        catch { }
-        return null;
-    }
 
-    private string BuildPlayerUrl(string videoPath, double startSeconds, bool fullscreen)
-    {
-        string page = new Uri(Path.Combine(AppContext.BaseDirectory, "mediaplayer", "player.html")).AbsoluteUri;
-        string src = new Uri(videoPath).AbsoluteUri;
-        string t = startSeconds.ToString("0.###", CultureInfo.InvariantCulture);
-        return $"{page}?src={Uri.EscapeDataString(src)}&t={t}&mode={(fullscreen ? "fullscreen" : "inline")}&autoplay={(_playerPlaying ? 1 : 0)}&volume={_playerVolume.ToString(CultureInfo.InvariantCulture)}&muted={(_playerMuted ? 1 : 0)}";
-    }
-
-    private void HandlePlayerMessage(string json, bool fullscreen)
-    {
-        try
+        bool deleted = await _library.DeleteAsync(item);
+        if (deleted)
         {
-            using var doc = JsonDocument.Parse(json);
-            JsonElement root = doc.RootElement;
-            string type = root.GetProperty("type").GetString() ?? "";
-
-            switch (type)
-            {
-                case "state":
-                    ReadPlayerState(root);
-                    break;
-                case "fs":
-                    string act = root.TryGetProperty("act", out var ae) ? ae.GetString() ?? "" : "";
-                    if (fullscreen && act == "exit") CloseFullscreenPlayer();
-                    else if (!fullscreen && act == "enter" && _viewerItem is { } item && !_switchingPlayer)
-                        _ = OpenFullscreenPlayerAsync(item);
-                    break;
-
-                case "close":
-                    if (fullscreen) CloseFullscreenPlayer(); else CloseViewer();
-                    break;
-            }
+            ShowInfoBar(InfoBarSeverity.Success, "Replay deleted",
+                "The replay was permanently deleted.", "delete");
         }
-        catch (Exception ex)
+        else
         {
-            Logger.Warn($"Player message parse failed: {ex.Message}");
+            ShowInfoBar(InfoBarSeverity.Error, "Couldn't delete replay",
+                "The replay is in use or can't be removed.", "delete");
         }
     }
 
@@ -1674,8 +1332,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 if (!ReferenceEquals(oldPage, _currentPage)) oldPage.Visibility = Visibility.Collapsed;
             });
     }
-
-    private static bool IsFiniteNumber(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
 
     private static DependencyProperty? AnimationProperty(string property)
     {
@@ -1875,12 +1531,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void ShowFromTray()
     {
-        if (_fsWindow != null)
-        {
-            try { _fsWindow.Activate(); } catch { }
-            return;
-        }
-
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         _isHidden = false;
@@ -2212,7 +1862,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         SaveReplayResult result;
         try
         {
-            result = await _engine.SaveReplayAsync(_tempDir, destDir).ConfigureAwait(true);
+            // Recorder cleanup can temporarily hold engine locks. Start the save on a
+            // worker so the hotkey never blocks the dispatcher waiting for them.
+            result = await Task.Run(() => _engine.SaveReplay(_tempDir, destDir)).ConfigureAwait(true);
         }
         catch (Exception ex)
         {

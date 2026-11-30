@@ -11,11 +11,13 @@ Newest entries go on top.
 - **Fragmented-MP4 replay ring.** ScreenRecorderLib writes fragmented MP4 to a temporary file. The app keeps the initialization segment plus the recent fragments within a byte budget derived from the selected bitrate. Saves copy a keyframe-aligned suffix without re-encoding; if no keyframe exists after the requested point, the clip starts at the earliest available keyframe.
 - **Managed encoder detection.** Capability reporting maps H.264 and HEVC hardware/software support for ScreenRecorderLib. AV1 preferences fall back to H.264 because ScreenRecorderLib does not expose an AV1 encoder.
 - **Reworked home page.** A single hero card now carries the status pill, the hotkey pill, the monitor/refresh artwork and the **Save Replay** / **Start Replay** actions. Live CPU and memory cards underneath adopt the system accent colour and keep a short sparkline history; the sparklines switch to the alert colour at 90% or above.
+- **Native WPF replay player.** Replays now open in a separate WPF `MediaElement` window owned by the main window. WebView2 is no longer required for playback.
 
 ### Fixed
 
 - **Low frame rate and distorted audio.** Replay capture now uses ScreenRecorderLib's H.264/HEVC and AAC pipeline with the configured frame rate and audio inputs instead of the failing native pipeline.
 - **Hotkey save froze the UI.** Saving runs on a background task and reports progress while the copy completes. The encoding notification no longer waits ten seconds before appearing or leaves the app stuck.
+- **Hotkey during silent recovery froze the app.** Recorder stop/dispose no longer holds the engine operation lock, status polls avoid the lock-order inversion, and a save requested during recovery waits on a worker instead of blocking the UI thread.
 - **Capture health turned red after a few minutes.** Ring compaction copied the whole replay file on the recorder callback thread, starving capture of frames. Compaction now runs on a background task and copies only a short tail under the stream lock when swapping files.
 - **Health bar reported a false stall on a quiet desktop.** ScreenRecorderLib only raises frame events when it produces frames, so a still image could leave the frame heartbeat unchanged. Health is now based on the recorder's own status; if frames genuinely stop arriving, the recorder restarts silently instead of showing an error.
 - **Unreadable clips after ring compaction.** The ring flushes buffered writes before a second handle reads it, derives sample offsets from the fragment's current position, and patches only the saved fragment metadata.
@@ -24,6 +26,9 @@ Newest entries go on top.
 
 ### Changed
 
+- **One replay at a time.** Opening another replay closes the current player window before the new one opens. If the replay being played is deleted from the gallery, the player closes and releases the file before deletion.
+- **Permanent deletion.** Gallery deletion removes the replay folder immediately instead of sending it to the Recycle Bin.
+- **WebView2 removed.** Playback uses WPF `MediaElement`, so the WebView2 package, runtime check and bundled player page are gone.
 - **MP4 output only.** Saved clips always use the `.mp4` extension; the Advanced container picker is fixed to MP4.
 - **No game injection.** Clip notifications use the WPF-UI popup. ScreenRecorderLib captures windows through Windows Graphics Capture or DXGI Desktop Duplication from the app process.
 - **MIT license.** The project is now licensed under the MIT License. The installer notice and documentation were updated to match.

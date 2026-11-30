@@ -14,7 +14,7 @@ public sealed class RecorderEngine : IDisposable
 {
     private volatile bool _armed;
     private bool _specific;
-    private bool _paused;
+    private volatile bool _paused;
     private GameDetector? _detector;
     private System.Threading.Timer? _targetTimer;
     private CaptureWindow? _target;
@@ -22,9 +22,9 @@ public sealed class RecorderEngine : IDisposable
     private DateTime _candidateSince;
     private DateTime _startedAt;
     private DateTime _retryAt;
-    private string _targetState = "STOPPED";
-    public bool IsPaused { get { lock (_opLock) return _armed && _specific && _paused; } }
-    public string TargetState { get { lock (_opLock) return _targetState; } }
+    private volatile string _targetState = "STOPPED";
+    public bool IsPaused => _armed && _specific && _paused;
+    public string TargetState => _targetState;
     private readonly object _lock = new();
     private readonly object _opLock = new();
     private readonly Settings _settings;
@@ -32,11 +32,13 @@ public sealed class RecorderEngine : IDisposable
     private readonly ReplayEngine _engine = new();
     private int _saveInFlight;
     private long _activeSaveJobId;
+    private volatile int _saveProgress;
 
     private long _lastHealthTicks = -1;
     private int _noProgressPolls;
     private string _tempDir = "";
     private volatile bool _recovering;
+    private long _lastRecoveryUtcTicks;
     private string _activeKey = "";
     private string? _pendingKey;
     private DateTime _pendingKeySince;
@@ -140,6 +142,7 @@ public sealed class RecorderEngine : IDisposable
                     _lastHealthTicks = -1;
                     _noProgressPolls = 0;
                 }
+                Interlocked.Exchange(ref _lastRecoveryUtcTicks, DateTime.UtcNow.Ticks);
                 _recovering = false;
             }
         });
@@ -566,8 +569,28 @@ public sealed class RecorderEngine : IDisposable
 
     public async Task<SaveReplayResult> SaveReplayAsync(string tempDir, string destDir)
     {
-        if (!TryBeginSave(destDir, out PendingSaveJob? job, out SaveReplayResult failure))
-            return failure;
+        // A hotkey can arrive while a silent recovery is swapping recorders. Wait for
+        // it to finish on this worker so the save sees the new live buffer instead of
+        // failing with a transient "not recording" result.
+        bool waitedForRecovery = false;
+        for (int i = 0; i < 60 && _recovering; i++)
+        {
+            waitedForRecovery = true;
+            await Task.Delay(50).ConfigureAwait(false);
+        }
+        bool recentRecovery = DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastRecoveryUtcTicks)
+            < TimeSpan.FromSeconds(8).Ticks;
+        bool allowRetry = waitedForRecovery || recentRecovery;
+
+        PendingSaveJob? job;
+        SaveReplayResult failure;
+        for (int attempt = 0; ; attempt++)
+        {
+            if (TryBeginSave(destDir, out job, out failure)) break;
+            if (!allowRetry || failure.Outcome != SaveReplayOutcome.NoSegments || attempt >= 3)
+                return failure;
+            await Task.Delay(1000).ConfigureAwait(false);
+        }
 
         try
         {
@@ -576,7 +599,8 @@ public sealed class RecorderEngine : IDisposable
             while (alive && result == ReplayEngine.SavePending)
             {
                 await Task.Delay(100).ConfigureAwait(false);
-                alive = _engine.TryPollSave(job!.JobId, out _, out result);
+                alive = _engine.TryPollSave(job!.JobId, out int progress, out result);
+                _saveProgress = alive ? progress : 0;
             }
             return FinishSave(job!, result);
         }
@@ -586,33 +610,24 @@ public sealed class RecorderEngine : IDisposable
             CleanupFailedSaveFolder(job!.SaveFolder);
             Interlocked.Exchange(ref _activeSaveJobId, 0L);
             Interlocked.Exchange(ref _saveInFlight, 0);
+            _saveProgress = 0;
             return ProbeWriteBlocked(job.DestDir, ex);
         }
     }
 
-    public int SaveProgress
-    {
-        get
-        {
-            long id = Interlocked.Read(ref _activeSaveJobId);
-            if (id != 0 && _engine.TryPollSave((ulong)id, out int progress, out _))
-                return progress;
-            return _engine.SaveProgress;
-        }
-    }
+    public int SaveProgress => _saveProgress;
 
     private bool TryBeginSave(string destDir, out PendingSaveJob? job, out SaveReplayResult failure)
     {
         job = null;
         failure = default;
-        lock (_lock)
+        // IsRunning polls the engine and may take its operation lock. Do not wrap it
+        // in _lock here: Start() takes the two locks in the opposite order.
+        if (!IsRunning)
         {
-            if (!IsRunning)
-            {
-                Logger.Warn("SaveReplay requested but recorder is not running.");
-                failure = new SaveReplayResult(SaveReplayOutcome.NotRecording);
-                return false;
-            }
+            Logger.Warn("SaveReplay requested but recorder is not running.");
+            failure = new SaveReplayResult(SaveReplayOutcome.NotRecording);
+            return false;
         }
         if (Interlocked.CompareExchange(ref _saveInFlight, 1, 0) != 0)
         {
@@ -644,6 +659,7 @@ public sealed class RecorderEngine : IDisposable
                 VideoPath = destVideo,
             };
             Interlocked.Exchange(ref _activeSaveJobId, (long)jobId);
+            _saveProgress = 0;
             return true;
         }
         catch (Exception ex)
@@ -673,6 +689,7 @@ public sealed class RecorderEngine : IDisposable
     {
         Interlocked.Exchange(ref _activeSaveJobId, 0L);
         Interlocked.Exchange(ref _saveInFlight, 0);
+        _saveProgress = 0;
 
         if (rc == ReplayEngine.SaveOk && File.Exists(job.VideoPath))
         {

@@ -156,7 +156,6 @@ Section "Instant Replay (Required)" SecMain
         Delete "$INSTDIR\*.xbf"
         Delete "$INSTDIR\*.mui"
         RMDir /r "$INSTDIR\assets"
-        RMDir /r "$INSTDIR\mediaplayer"
         RMDir /r "$INSTDIR\meta"
         RMDir /r "$INSTDIR\symbols"
         RMDir /r "$INSTDIR\Themes"

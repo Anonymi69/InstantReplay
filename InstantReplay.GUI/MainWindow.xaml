@@ -30,7 +30,6 @@
             Background="{DynamicResource BgBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
@@ -71,21 +70,8 @@
                 </StackPanel>
             </ui:TitleBar.TrailingContent>
         </ui:TitleBar>
-        <ui:InfoBar x:Name="WebViewRequirementBar"
-                Visibility="Collapsed"
-                Grid.Row="1"
-                Margin="12,8,12,0"
-                IsOpen="False"
-                IsClosable="False"
-                Severity="Warning"
-                Title="WebView2 is required for playback"
-                Message="The media player will not work without the WebView2 Runtime.">
-            <ui:Button Content="Download WebView2"
-                    Click="DownloadWebView2Button_Click"/>
-        </ui:InfoBar>
-
         <Grid x:Name="NavRoot"
-                Grid.Row="2">
+                Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
@@ -881,54 +867,6 @@
                                         VerticalAlignment="Center"
                                         Margin="14,0,0,0"/>
                             </StackPanel>
-                        </Grid>
-                    </Grid>
-
-                    <Grid x:Name="ViewerPage"
-                            Visibility="Collapsed">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="*"/>
-                        </Grid.RowDefinitions>
-
-                        <ui:Button x:Name="ViewerBackButton"
-                                Style="{StaticResource BaseButtonStyle}"
-                                Height="36"
-                                Padding="14,0"
-                                Margin="0,0,0,14"
-                                HorizontalAlignment="Left"
-                                Click="ViewerBackButton_Click">
-                            <StackPanel Orientation="Horizontal"
-                                    VerticalAlignment="Center">
-                                <ui:FontIcon Glyph="&#59179;"
-                                        FontFamily="{DynamicResource SymbolThemeFontFamily}"
-                                        FontSize="14"
-                                        Foreground="{Binding Foreground, ElementName=ViewerBackButton}"/>
-                                <TextBlock Text="Back to gallery"
-                                        VerticalAlignment="Center"
-                                        Foreground="{Binding Foreground, ElementName=ViewerBackButton}"
-                                        Margin="8,0,0,0"/>
-                            </StackPanel>
-                        </ui:Button>
-
-                        <Grid x:Name="PlayerViewport"
-                                Grid.Row="1"
-                                SizeChanged="PlayerViewport_SizeChanged">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-
-                            <Border x:Name="PlayerCard"
-                                    Background="Black"
-                                    CornerRadius="12"
-                                    VerticalAlignment="Center"
-                                    HorizontalAlignment="Center">
-                                <Grid x:Name="InlinePlayerHost">
-                                    <Image x:Name="ViewerPoster"
-                                            Stretch="Uniform"
-                                            IsHitTestVisible="False"/>
-                                </Grid>
-                            </Border>
                         </Grid>
                     </Grid>
 

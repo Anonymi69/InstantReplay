@@ -27,9 +27,10 @@ Instant Replay is a free, open-source replay recorder. This document describes t
 - No telemetry, analytics or tracking.
 - No background services or scheduled tasks.
 - No modification of system files or Windows settings beyond its own registry entries.
-- The app targets .NET Framework 4.8 and requires WebView2 for local replay playback. It uses no Java helpers or virtual audio drivers; recording and MP4 writing use ScreenRecorderLib.
+- The app targets .NET Framework 4.8 and uses WPF `MediaElement` for local replay playback in a separate window owned by the main window. It uses no Java helpers or virtual audio drivers; recording and MP4 writing use ScreenRecorderLib.
+- Deleting a replay from the gallery permanently removes its folder; it is not sent to the Recycle Bin.
 
-The GitHub button opens the project's page in your browser; an interactive installer can also open it after installation. When the WebView2 Runtime is missing, a persistent warning has a **Download WebView2** button that opens Microsoft's official Runtime download page. The app does not automatically download or install WebView2.
+The GitHub button opens the project's page in your browser; an interactive installer can also open it after installation.
 
 ## Updates and network access
 

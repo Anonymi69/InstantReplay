@@ -28,6 +28,7 @@ public sealed class ReplayEngine : IDisposable
     private const int PreferencePreferIGpu = 1 << 11;
 
     private readonly object _opLock = new();
+    private readonly object _startLock = new();
     private Recorder? _recorder;
     private FragmentedMp4ReplayStream? _ring;
     private StartConfig? _config;
@@ -72,11 +73,12 @@ public sealed class ReplayEngine : IDisposable
         int outputWidthCap = 3840, int outputHeightCap = 2160, int encoderOptions = 0,
         int canvasWidth = 0, int canvasHeight = 0)
     {
+        StartConfig config;
         lock (_opLock)
         {
             if (_recorder != null && _isBuffering && !_hasError) return true;
 
-            var config = new StartConfig
+            config = new StartConfig
             {
                 MonitorIndex = monitorIndex,
                 RingSeconds = Math.Max(1, ringSeconds),
@@ -94,70 +96,81 @@ public sealed class ReplayEngine : IDisposable
                 CanvasWidth = canvasWidth,
                 CanvasHeight = canvasHeight,
             };
-
-            return StartCore(config);
         }
+
+        return StartCore(config);
     }
 
     private bool StartCore(StartConfig config)
     {
-        StopCore();
-
-        LastStartError = "";
-        _hasError = false;
-        _stopping = false;
-        _config = config;
-
-        try
+        // Serialize start/restarts without holding _opLock while ScreenRecorderLib
+        // stops or disposes; UI status polls need _opLock to stay responsive.
+        lock (_startLock)
         {
-            var sources = BuildRecordingSources(config, out string? sourceError);
-            if (sources.Count == 0 || !string.IsNullOrEmpty(sourceError))
+            StopCore();
+
+            lock (_opLock)
             {
-                LastStartError = sourceError ?? "No capture source is available.";
-                _hasError = true;
-                Logger.Error($"[Engine] {LastStartError}");
-                return false;
+                LastStartError = "";
+                _hasError = false;
+                _stopping = false;
+                _config = config;
             }
 
-            var options = BuildOptions(config, sources);
-            long byteBudget = Math.Min(2L * 1024 * 1024 * 1024,
-                Math.Max(96L * 1024 * 1024, (long)config.BitrateKbps * 125 * config.RingSeconds * 2));
-            var ring = new FragmentedMp4ReplayStream(config.RingSeconds, byteBudget);
-            var recorder = Recorder.CreateRecorder(options);
-            if (recorder == null)
+            try
             {
-                ring.Dispose();
-                LastStartError = "ScreenRecorderLib could not create a recorder.";
+                var sources = BuildRecordingSources(config, out string? sourceError);
+                if (sources.Count == 0 || !string.IsNullOrEmpty(sourceError))
+                {
+                    LastStartError = sourceError ?? "No capture source is available.";
+                    _hasError = true;
+                    Logger.Error($"[Engine] {LastStartError}");
+                    return false;
+                }
+
+                var options = BuildOptions(config, sources);
+                long byteBudget = Math.Min(2L * 1024 * 1024 * 1024,
+                    Math.Max(96L * 1024 * 1024, (long)config.BitrateKbps * 125 * config.RingSeconds * 2));
+                var ring = new FragmentedMp4ReplayStream(config.RingSeconds, byteBudget);
+                var recorder = Recorder.CreateRecorder(options);
+                if (recorder == null)
+                {
+                    ring.Dispose();
+                    LastStartError = "ScreenRecorderLib could not create a recorder.";
+                    _hasError = true;
+                    Logger.Error($"[Engine] {LastStartError}");
+                    return false;
+                }
+
+                WireEvents(recorder);
+                recorder.Record(ring);
+
+                lock (_opLock)
+                {
+                    _recorder = recorder;
+                    _ring = ring;
+                    _isBuffering = true;
+                    _paused = false;
+                    Interlocked.Increment(ref _healthHeartbeat);
+                }
+
+                string codec = CodecName(config.Preference);
+                string sourceName = config.Method == CaptureMethod.Wgc && config.TargetWindow != IntPtr.Zero
+                    ? "WGC window capture"
+                    : config.Method == CaptureMethod.Dxgi ? "DXGI display capture" : "WGC display capture";
+                Logger.Info($"[Engine] Buffering started: {sourceName}, {codec}, {config.Fps} fps, " +
+                            $"{config.RingSeconds}s ring, bitrate {config.BitrateKbps} kbps, " +
+                            $"system audio={(config.CaptureAudio ? "on" : "off")}, " +
+                            $"mic={(config.CaptureMic ? (config.MicDevice.Length > 0 ? config.MicDevice : "default") : "off")}.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LastStartError = ex.Message;
                 _hasError = true;
-                Logger.Error($"[Engine] {LastStartError}");
+                Logger.Error("[Engine] Buffering could not start", ex);
                 return false;
             }
-
-            WireEvents(recorder);
-            recorder.Record(ring);
-
-            _recorder = recorder;
-            _ring = ring;
-            _isBuffering = true;
-            _paused = false;
-            Interlocked.Increment(ref _healthHeartbeat);
-
-            string codec = CodecName(config.Preference);
-            string sourceName = config.Method == CaptureMethod.Wgc && config.TargetWindow != IntPtr.Zero
-                ? "WGC window capture"
-                : config.Method == CaptureMethod.Dxgi ? "DXGI display capture" : "WGC display capture";
-            Logger.Info($"[Engine] Buffering started: {sourceName}, {codec}, {config.Fps} fps, " +
-                        $"{config.RingSeconds}s ring, bitrate {config.BitrateKbps} kbps, " +
-                        $"system audio={(config.CaptureAudio ? "on" : "off")}, " +
-                        $"mic={(config.CaptureMic ? (config.MicDevice.Length > 0 ? config.MicDevice : "default") : "off")}.");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            LastStartError = ex.Message;
-            _hasError = true;
-            Logger.Error("[Engine] Buffering could not start", ex);
-            return false;
         }
     }
 
@@ -446,19 +459,27 @@ public sealed class ReplayEngine : IDisposable
 
     public void StopBuffering()
     {
-        lock (_opLock) { StopCore(); }
+        lock (_startLock) StopCore();
     }
 
     private void StopCore()
     {
-        var recorder = _recorder;
-        var ring = _ring;
-        _recorder = null;
-        _ring = null;
-        _isBuffering = false;
-        _paused = false;
-        _stopping = true;
+        Recorder? recorder;
+        FragmentedMp4ReplayStream? ring;
+        lock (_opLock)
+        {
+            recorder = _recorder;
+            ring = _ring;
+            _recorder = null;
+            _ring = null;
+            _isBuffering = false;
+            _paused = false;
+            _stopping = true;
+        }
 
+        // ScreenRecorderLib.Stop/Dispose can block while its callback thread drains.
+        // Never do that while holding _opLock: the UI polls status and starts saves
+        // through the same lock, so a slow dispose would freeze the window.
         if (recorder != null)
         {
             Logger.Debug("[Engine] StopCore: stopping recorder.");
@@ -498,12 +519,13 @@ public sealed class ReplayEngine : IDisposable
     public bool SwitchSource(CaptureMethod method, int monitorIndex, IntPtr window, uint options,
                              int canvasWidth = 0, int canvasHeight = 0)
     {
+        StartConfig next;
         lock (_opLock)
         {
             var config = _config;
             if (config == null) return false;
 
-            var next = config with
+            next = config with
             {
                 Method = method,
                 MonitorIndex = monitorIndex,
@@ -512,13 +534,14 @@ public sealed class ReplayEngine : IDisposable
                 CanvasWidth = canvasWidth,
                 CanvasHeight = canvasHeight,
             };
-            bool ok = StartCore(next);
-            if (ok)
-                Logger.Info($"[Engine] Capture switched to {method} (display {monitorIndex}, window 0x{window.ToInt64():X}).");
-            else
-                LastStartError = GetLastErrorMessage();
-            return ok;
         }
+
+        bool ok = StartCore(next);
+        if (ok)
+            Logger.Info($"[Engine] Capture switched to {method} (display {monitorIndex}, window 0x{window.ToInt64():X}).");
+        else
+            LastStartError = GetLastErrorMessage();
+        return ok;
     }
 
     public int SaveReplay(string outPath, int secondsBack)
@@ -769,12 +792,15 @@ public sealed class ReplayEngine : IDisposable
 
     public void Shutdown()
     {
-        lock (_opLock)
+        lock (_startLock)
         {
             StopCore();
-            _saveJobs.Clear();
-            foreach (var stream in _retiredStreams) TryDeleteStream(stream);
-            _retiredStreams.Clear();
+            lock (_opLock)
+            {
+                _saveJobs.Clear();
+                foreach (var stream in _retiredStreams) TryDeleteStream(stream);
+                _retiredStreams.Clear();
+            }
         }
     }
 
@@ -782,7 +808,10 @@ public sealed class ReplayEngine : IDisposable
 
     private void RetireStream(FragmentedMp4ReplayStream stream)
     {
-        if (!_retiredStreams.Contains(stream)) _retiredStreams.Add(stream);
+        lock (_opLock)
+        {
+            if (!_retiredStreams.Contains(stream)) _retiredStreams.Add(stream);
+        }
     }
 
     private void DisposeRetiredStreamsIfIdle()
