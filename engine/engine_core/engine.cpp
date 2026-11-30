@@ -14,6 +14,7 @@
 #undef INITGUID
 
 #include <ksmedia.h>
+#include <limits>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -158,8 +159,6 @@ namespace
     class GpuPipeline;
     struct VideoFrame;
 
-    // A pooled NV12 render target. Frames hold shared references so a save job
-    // can keep the texture alive after the ring evicts it.
     struct GpuTexture
     {
         ComPtr<ID3D11Texture2D> texture;
@@ -175,9 +174,6 @@ namespace
         ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
     };
 
-    // Zero-copy pipeline: capture textures stay on the GPU, are converted to
-    // NV12 with the D3D11 video processor, and are handed to Media Foundation
-    // as DXGI surface buffers. No per-frame CPU readback or BGRA conversion.
     class GpuPipeline : public std::enable_shared_from_this<GpuPipeline>
     {
     public:
@@ -357,7 +353,6 @@ namespace
         int outputWidth = 0;
         int outputHeight = 0;
 
-        // Updated live by IR_SetCanvasHint; the capture thread reads these.
         std::atomic<int> capWidth{0};
         std::atomic<int> capHeight{0};
     };
@@ -951,7 +946,7 @@ namespace
     {
         D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
         D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_11_0;
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #if defined(_DEBUG)
         flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
@@ -1137,7 +1132,7 @@ namespace
         videoContext->VideoProcessorSetOutputBackgroundColor(processor, TRUE, &background);
 
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE inputColor{};
-        inputColor.RGB_Range = 1; // full-range RGB from the capture API
+        inputColor.RGB_Range = 1;
         inputColor.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
         videoContext->VideoProcessorSetStreamColorSpace(processor, 0, &inputColor);
 
@@ -1289,8 +1284,6 @@ namespace
                 }
                 else
                 {
-                    // Fall back to the CPU converter if this GPU/format pair
-                    // cannot be handled by the video processor.
                     engine->lastHresult = hr;
                     gpu->available.store(false, std::memory_order_relaxed);
                 }
@@ -1540,8 +1533,6 @@ namespace
         ctx.pool = nullptr;
         ctx.item = nullptr;
         ctx.staging.Reset();
-        // The device and context are owned by the engine so save jobs can keep
-        // using them after the capture thread exits.
         winrt::uninit_apartment();
     }
 
@@ -1694,7 +1685,6 @@ namespace
 
         ctx.duplication.Reset();
         ctx.staging.Reset();
-        // Device/context stay alive in the engine for asynchronous saves.
         if (comInitialized)
             CoUninitialize();
     }
@@ -1726,8 +1716,6 @@ namespace
         if (!engine.gpu)
         {
             engine.gpu = std::make_shared<GpuPipeline>();
-            // GPU surfaces only pay off with a hardware encoder; software
-            // encoders keep the proven CPU path.
             engine.gpu->Initialize((engine.activeEncoder % 10) < 4);
         }
 
@@ -1972,16 +1960,45 @@ namespace
 
         const int64_t base = video.front().pts100ns;
         std::vector<uint8_t> canvas;
+
+        // MF SinkWriter expects samples from all streams in timestamp order.
+        // Writing the whole video stream first and the audio stream afterwards
+        // makes the writer throttle each video sample while it waits for audio
+        // data, which can stall an encode for many seconds. Merge both streams
+        // by presentation time instead.
+        size_t audioIndex = 0;
+        auto writeAudioUpTo = [&](int64_t pts) -> HRESULT
+        {
+            while (audioIndex < audio.size() && audio[audioIndex].pts100ns <= pts)
+            {
+                const AudioBlock &block = audio[audioIndex++];
+                const int64_t duration = static_cast<int64_t>(block.pcm.size() / 2) * 10000000ll / 48000ll;
+                auto sample = MakeSample(block.pcm.data(), block.pcm.size() * sizeof(int16_t),
+                                         std::max<int64_t>(0, block.pts100ns - base), duration);
+                if (!sample)
+                    continue;
+                const HRESULT hrAudio = writer->WriteSample(audioStream, sample.Get());
+                if (FAILED(hrAudio))
+                {
+                    SetIrError("WriteSample(audio) failed: 0x%08lX", hrAudio);
+                    return hrAudio;
+                }
+            }
+            return S_OK;
+        };
+
         for (size_t i = 0; i < video.size(); ++i)
         {
             const VideoFrame &frame = video[i];
             const int64_t time = std::max<int64_t>(0, frame.pts100ns - base);
             ComPtr<IMFSample> sample;
 
+            hr = writeAudioUpTo(frame.pts100ns);
+            if (FAILED(hr))
+                return hr;
+
             if (useGpuSurfaces && gpu)
             {
-                // SaveWorker only enables GPU samples for uniform resolution,
-                // so any mismatch here is a bug and must fall back to CPU.
                 if (frame.width != baseW || frame.height != baseH)
                 {
                     SetIrError("GPU sample skipped for letterboxed frame %llu", static_cast<unsigned long long>(i));
@@ -2017,21 +2034,9 @@ namespace
                 progress.store(20 + static_cast<int>(60 * (i + 1) / video.size()), std::memory_order_relaxed);
         }
 
-        for (size_t i = 0; i < audio.size(); ++i)
-        {
-            const AudioBlock &block = audio[i];
-            const int64_t duration = static_cast<int64_t>(block.pcm.size() / 2) * 10000000ll / 48000ll;
-            auto sample = MakeSample(block.pcm.data(), block.pcm.size() * sizeof(int16_t),
-                                     std::max<int64_t>(0, block.pts100ns - base), duration);
-            if (!sample)
-                continue;
-            hr = writer->WriteSample(audioStream, sample.Get());
-            if (FAILED(hr))
-            {
-                SetIrError("WriteSample(audio) failed: 0x%08lX", hr);
-                return hr;
-            }
-        }
+        hr = writeAudioUpTo(std::numeric_limits<int64_t>::max());
+        if (FAILED(hr))
+            return hr;
 
         progress.store(92, std::memory_order_relaxed);
         hr = writer->Finalize();
@@ -2097,8 +2102,6 @@ namespace
             }
         }
 
-        // Mixed-resolution replays still need the CPU letterbox pass. The
-        // normal fixed-resolution case stays entirely on the GPU.
         const bool useGpuSurfaces = allGpu && !needsLetterbox && gpu &&
                                     gpu->available.load(std::memory_order_relaxed) &&
                                     vendorIndex >= 0 && vendorIndex < 4;
@@ -2121,8 +2124,6 @@ namespace
                               useGpuSurfaces ? gpu.get() : nullptr, useGpuSurfaces, job->progress);
         if (FAILED(hr) && useGpuSurfaces)
         {
-            // DXGI surface input can be rejected by a driver/MFT. Convert the
-            // already-captured GPU frames once, then retry on the CPU path.
             ClearIrError();
             if (!EnsureCpuFrames(video, gpu.get()))
             {
@@ -2430,8 +2431,6 @@ IR_API int IR_Start(void *handle,
         engine->startQpc.store(startQpc, std::memory_order_relaxed);
         engine->running = true;
 
-        // Recreate the GPU pipeline so its hardware-encoder decision matches
-        // this session. Any in-flight save keeps its own shared reference.
         engine->gpu.reset();
         StartCaptureThread(*engine);
 
