@@ -1955,9 +1955,38 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             string? exePath = Compat.ProcessPath;
             if (!string.IsNullOrEmpty(exePath))
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = exePath, UseShellExecute = true });
+            {
+                // The single-instance mutex is owned by this process until it exits, so
+                // launching immediately would only signal this window and leave no app
+                // running after shutdown. Wait from a detached helper instead.
+                int currentPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+                string escapedExe = exePath!.Replace("'", "''");
+                string scriptPath = Path.Combine(Path.GetTempPath(),
+                    $"instantreplay-restart-{currentPid}-{Guid.NewGuid():N}.ps1");
+                string script =
+                    "$ErrorActionPreference = 'SilentlyContinue'\n" +
+                    $"$exe = '{escapedExe}'\n" +
+                    $"$waitPid = {currentPid}\n" +
+                    "for ($i = 0; $i -lt 150; $i++) {\n" +
+                    "    if (-not (Get-Process -Id $waitPid)) { break }\n" +
+                    "    Start-Sleep -Milliseconds 200\n" +
+                    "}\n" +
+                    "Start-Process -FilePath $exe\n" +
+                    "Remove-Item -LiteralPath $PSCommandPath -Force\n";
+                File.WriteAllText(scriptPath, script);
+
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                });
+            }
             else
+            {
                 Logger.Error("RestartApplication: could not determine the running executable's path.");
+            }
         }
         catch (Exception ex)
         {
@@ -3228,18 +3257,19 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _recDotPulseTimer?.Stop();
         _hotkeyPulseTimer?.Stop();
         EnableWindow(_hwnd, true);
-        Task cleanup = Task.Run(() =>
-        {
-            try { _engine.Stop(); _engine.Dispose(); }
-            catch (Exception ex) { Logger.Warn($"Engine cleanup during exit failed: {ex.Message}"); }
-        });
-        if (Task.WhenAny(cleanup, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult() != cleanup)
-            Logger.Warn("Engine cleanup during exit timed out; forcing application exit.");
         ClipNotificationWindow.Shutdown();
 
         _taskbarBadge?.Dispose();
         ReleaseBadgeIcons();
         _trayIcon?.Dispose();
+
+        // ScreenRecorderLib can take a moment to drain its callback thread. Never block
+        // the dispatcher here: the restart button would appear frozen until that finishes.
+        Task cleanup = Task.Run(() =>
+        {
+            try { _engine.Stop(); _engine.Dispose(); }
+            catch (Exception ex) { Logger.Warn($"Engine cleanup during exit failed: {ex.Message}"); }
+        });
 
         void FinishExit()
         {
@@ -3248,9 +3278,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             Environment.Exit(0);
         }
 
-        if (!_dq.TryEnqueue(FinishExit)) FinishExit();
-        else _ = Task.Run(async () =>
+        _ = Task.Run(async () =>
         {
+            Task finished = await Task.WhenAny(cleanup, Task.Delay(TimeSpan.FromSeconds(2)));
+            if (finished != cleanup)
+                Logger.Warn("Engine cleanup during exit timed out; forcing application exit.");
+
+            if (!_dq.TryEnqueue(FinishExit)) FinishExit();
             await Task.Delay(TimeSpan.FromSeconds(2));
             Environment.Exit(0);
         });
