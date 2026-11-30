@@ -30,6 +30,7 @@
     <PackageReference Include="ScreenRecorderLib" Version="7.0.1" />
     <PackageReference Include="WPF-UI" Version="4.3.0" />
     <PackageReference Include="WPF-UI.Tray" Version="4.3.0" />
+    <PackageReference Include="MediaFoundation" Version="3.1.0" />
   </ItemGroup>
 
   <ItemGroup>

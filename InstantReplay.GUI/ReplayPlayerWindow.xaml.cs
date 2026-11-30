@@ -1,32 +1,81 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using InstantReplay.GUI.Playback;
 using InstantReplay.Models;
 using InstantReplay.Services;
 
 namespace InstantReplay.GUI;
 
 /// <summary>
-/// Standalone WPF replay player. Only one instance is created by MainWindow at a time.
+/// Standalone Media Foundation replay player. Only one instance is created by MainWindow at a time.
 /// </summary>
-public sealed partial class ReplayPlayerWindow : Window
+public sealed partial class ReplayPlayerWindow : Wpf.Ui.Controls.FluentWindow
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public uint Size;
+        public NativeRect Monitor;
+        public NativeRect WorkArea;
+        public uint Flags;
+    }
+
+    private const uint MonitorDefaultToNearest = 0;
+    private const uint SwpNoMove = 0x0001;
+    private const uint SwpNoSize = 0x0002;
+    private const uint SwpShowWindow = 0x0040;
+    private const uint SwpFrameChanged = 0x0020;
+    private static readonly IntPtr HwndTopmost = new(-1);
+    private static readonly IntPtr HwndNotopmost = new(-2);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
+    private readonly MfPlayer _player = new();
     private readonly DispatcherTimer _pollTimer;
-    private bool _mediaOpened;
-    private bool _isPlaying;
-    private bool _pendingPlay = true;
+    private bool _pendingOpen;
     private bool _updatingUi;
     private bool _seeking;
-    private bool _releasing;
     private bool _closed;
     private bool _fullScreen;
+    private bool _muted;
     private WindowState _restoreState = WindowState.Normal;
     private WindowStyle _restoreStyle = WindowStyle.SingleBorderWindow;
+    private ResizeMode _restoreResizeMode = ResizeMode.CanResize;
+    private Rect _restoreRect;
+    private Brush? _restoreBackground;
+    private Brush? _restoreBorderBrush;
+    private Thickness _restoreBorderThickness;
+    private Wpf.Ui.Controls.WindowCornerPreference _restoreCorner;
+    private Wpf.Ui.Controls.WindowBackdropType _restoreBackdrop;
+    private System.Windows.Shell.WindowChrome? _restoreChrome;
 
     public ReplayPlayerWindow(Window owner, ReplayItem item)
     {
@@ -35,9 +84,27 @@ public sealed partial class ReplayPlayerWindow : Window
         Item = item;
         Title = $"{Path.GetFileName(item.VideoPath)} - Instant Replay";
 
-        _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        _pollTimer.Tick += (_, _) => UpdatePosition();
-        Media.Volume = 1;
+        _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        _pollTimer.Tick += (_, _) =>
+        {
+            _player.Poll();
+            UpdatePosition();
+            if (!_player.VideoDisplayControlReady) UpdateVideoPosition();
+        };
+
+        VideoHost.SizeChanged += (_, _) => Dispatcher.BeginInvoke(new Action(UpdateVideoPosition));
+
+        _player.Ended += (_, _) =>
+        {
+            SetPlayGlyph(false, replay: true);
+            UpdatePosition();
+        };
+        _player.Failed += (_, message) =>
+        {
+            Logger.Warn($"[Player] {message}");
+            Fail(message);
+        };
+
         SetPlayGlyph(false);
         SetMuteGlyph(false);
         LoadIcon();
@@ -51,6 +118,18 @@ public sealed partial class ReplayPlayerWindow : Window
 
     public void Open()
     {
+        if (VideoHost.VideoHandle == IntPtr.Zero)
+        {
+            _pendingOpen = true;
+            VideoHost.Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_pendingOpen) return;
+                _pendingOpen = false;
+                Open();
+            }));
+            return;
+        }
+
         if (!File.Exists(Item.VideoPath))
         {
             Fail("This replay no longer exists.");
@@ -59,12 +138,13 @@ public sealed partial class ReplayPlayerWindow : Window
 
         try
         {
-            _mediaOpened = false;
-            _isPlaying = false;
-            _pendingPlay = true;
             StatusText.Visibility = Visibility.Collapsed;
-            Media.Source = new Uri(Item.VideoPath, UriKind.Absolute);
-            Media.Play();
+            _player.Open(Item.VideoPath, VideoHost.VideoHandle);
+            SetPlayGlyph(_player.IsPlaying);
+            UpdatePosition();
+            UpdateVideoPosition();
+            _pollTimer.Start();
+            Focus();
         }
         catch (Exception ex)
         {
@@ -89,45 +169,8 @@ public sealed partial class ReplayPlayerWindow : Window
         Closed -= onClosed;
     }
 
-    private void Media_MediaOpened(object sender, RoutedEventArgs e)
-    {
-        _mediaOpened = true;
-        double duration = Media.NaturalDuration.HasTimeSpan ? Media.NaturalDuration.TimeSpan.TotalSeconds : 0;
-        SeekSlider.Maximum = Math.Max(0.1, duration);
-        StatusText.Visibility = Visibility.Collapsed;
-
-        if (_pendingPlay)
-        {
-            _pendingPlay = false;
-            Media.Play();
-            _isPlaying = true;
-            SetPlayGlyph(true);
-        }
-
-        UpdatePosition();
-        _pollTimer.Start();
-        Focus();
-    }
-
-    private void Media_MediaEnded(object sender, RoutedEventArgs e)
-    {
-        _isPlaying = false;
-        SetPlayGlyph(false, replay: true);
-        UpdatePosition();
-    }
-
-    private void Media_MediaFailed(object sender, ExceptionRoutedEventArgs e)
-    {
-        Logger.Warn($"[Player] Media failed: {e.ErrorException.Message}");
-        _mediaOpened = false;
-        _isPlaying = false;
-        _pollTimer.Stop();
-        SetPlayGlyph(false);
-        Fail("Windows Media Player could not play this replay.");
-    }
-
     private void PlayButton_Click(object sender, RoutedEventArgs e) => TogglePlay();
-    private void MuteButton_Click(object sender, RoutedEventArgs e) => SetMuted(!Media.IsMuted);
+    private void MuteButton_Click(object sender, RoutedEventArgs e) => SetMuted(!_muted);
     private void FullscreenButton_Click(object sender, RoutedEventArgs e) => ToggleFullscreen();
     private void CloseButton_Click(object sender, RoutedEventArgs e) => CloseNow();
 
@@ -141,15 +184,15 @@ public sealed partial class ReplayPlayerWindow : Window
                 e.Handled = true;
                 break;
             case Key.Left:
-                Seek(Media.Position.TotalSeconds - 5);
+                Seek(TimeSliderValue() - 5);
                 e.Handled = true;
                 break;
             case Key.Right:
-                Seek(Media.Position.TotalSeconds + 5);
+                Seek(TimeSliderValue() + 5);
                 e.Handled = true;
                 break;
             case Key.M:
-                SetMuted(!Media.IsMuted);
+                SetMuted(!_muted);
                 e.Handled = true;
                 break;
             case Key.F:
@@ -170,65 +213,132 @@ public sealed partial class ReplayPlayerWindow : Window
     {
         _closed = true;
         ReleaseMedia();
+        _player.Dispose();
     }
 
     private void TogglePlay()
     {
-        if (!_mediaOpened) return;
-
-        double duration = Media.NaturalDuration.HasTimeSpan ? Media.NaturalDuration.TimeSpan.TotalSeconds : 0;
-        if (duration > 0 && Media.Position.TotalSeconds >= duration - 0.25)
-            Media.Position = TimeSpan.Zero;
-
-        if (_isPlaying)
-        {
-            Media.Pause();
-            _isPlaying = false;
-        }
-        else
-        {
-            Media.Play();
-            _isPlaying = true;
-        }
-
-        SetPlayGlyph(_isPlaying);
+        _player.TogglePlay();
+        SetPlayGlyph(_player.IsPlaying, _player.HasEnded);
     }
 
     private void Seek(double seconds)
     {
-        if (!_mediaOpened) return;
-        double max = Math.Max(0, SeekSlider.Maximum);
-        double value = double.IsNaN(seconds) ? 0 : Math.Min(max, Math.Max(0, seconds));
-        try { Media.Position = TimeSpan.FromSeconds(value); }
-        catch (Exception ex) { Logger.Warn($"[Player] Seek failed: {ex.Message}"); }
+        if (!_player.HasEnded && _player.DurationSeconds <= 0) return;
+        _player.Seek(seconds);
     }
 
     private void SetMuted(bool muted)
     {
-        Media.IsMuted = muted;
-        SetMuteGlyph(muted || Media.Volume <= 0.001);
+        _muted = muted;
+        _player.SetMuted(muted);
+        SetMuteGlyph(muted || VolumeSlider.Value <= 0.001);
     }
 
     private void ToggleFullscreen()
     {
         try
         {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
             if (!_fullScreen)
             {
-                _restoreState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState;
+                _restoreState = WindowState;
                 _restoreStyle = WindowStyle;
+                _restoreResizeMode = ResizeMode;
+                _restoreBackground = Background;
+                _restoreBorderBrush = BorderBrush;
+                _restoreBorderThickness = BorderThickness;
+                _restoreCorner = WindowCornerPreference;
+                _restoreBackdrop = WindowBackdropType;
+                _restoreChrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
+                _restoreRect = WindowState == WindowState.Maximized
+                    ? RestoreBounds
+                    : new Rect(Left, Top, Width, Height);
+
+                TitleBarRow.Height = new GridLength(0);
+                PlayerTitleBar.Visibility = Visibility.Collapsed;
+                ControlsBar.Visibility = Visibility.Collapsed;
+                Background = Brushes.Black;
+                BorderBrush = Brushes.Black;
+                BorderThickness = new Thickness(0);
+                WindowCornerPreference = Wpf.Ui.Controls.WindowCornerPreference.DoNotRound;
+                WindowBackdropType = Wpf.Ui.Controls.WindowBackdropType.None;
+                System.Windows.Shell.WindowChrome.SetWindowChrome(this, null);
                 WindowStyle = WindowStyle.None;
-                WindowState = WindowState.Maximized;
+                ResizeMode = ResizeMode.NoResize;
+                WindowState = WindowState.Normal;
+
+                NativeRect monitor = GetCurrentMonitorRect(hwnd);
+                int physicalWidth = Math.Max(1, monitor.Right - monitor.Left);
+                int physicalHeight = Math.Max(1, monitor.Bottom - monitor.Top);
+                double scaleX = 1;
+                double scaleY = 1;
+                PresentationSource? source = PresentationSource.FromVisual(this);
+                if (source?.CompositionTarget != null)
+                {
+                    scaleX = source.CompositionTarget.TransformFromDevice.M11;
+                    scaleY = source.CompositionTarget.TransformFromDevice.M22;
+                }
+
+                Left = monitor.Left * scaleX;
+                Top = monitor.Top * scaleY;
+                Width = physicalWidth * scaleX;
+                Height = physicalHeight * scaleY;
+                SetWindowPos(hwnd, HwndTopmost, monitor.Left, monitor.Top,
+                    physicalWidth, physicalHeight, SwpShowWindow | SwpFrameChanged);
+                Dispatcher.BeginInvoke(new Action(UpdateVideoPosition));
+
                 _fullScreen = true;
+                Focus();
             }
             else
             {
-                WindowState = _restoreState;
+                SetWindowPos(hwnd, HwndNotopmost, 0, 0, 0, 0,
+                    SwpNoMove | SwpNoSize | SwpShowWindow | SwpFrameChanged);
+
                 WindowStyle = _restoreStyle;
+                ResizeMode = _restoreResizeMode;
+                WindowState = _restoreState;
+                System.Windows.Shell.WindowChrome.SetWindowChrome(this, _restoreChrome);
+                TitleBarRow.Height = GridLength.Auto;
+                PlayerTitleBar.Visibility = Visibility.Visible;
+                ControlsBar.Visibility = Visibility.Visible;
+                Background = _restoreBackground ?? Brushes.Black;
+                BorderBrush = _restoreBorderBrush ?? Brushes.Black;
+                BorderThickness = _restoreBorderThickness;
+                WindowCornerPreference = _restoreCorner;
+                WindowBackdropType = _restoreBackdrop;
+
+                if (_restoreState == WindowState.Normal)
+                {
+                    Left = _restoreRect.Left;
+                    Top = _restoreRect.Top;
+                    Width = _restoreRect.Width;
+                    Height = _restoreRect.Height;
+                }
+
+                Dispatcher.BeginInvoke(new Action(UpdateVideoPosition));
                 _fullScreen = false;
             }
         }
         catch (Exception ex) { Logger.Warn($"[Player] Fullscreen toggle failed: {ex.Message}"); }
+    }
+
+    private NativeRect GetCurrentMonitorRect(IntPtr hwnd)
+    {
+        IntPtr monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+        var info = new MonitorInfo { Size = (uint)Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info)) return info.Monitor;
+
+        return new NativeRect
+        {
+            Left = 0,
+            Top = 0,
+            Right = GetSystemMetrics(0),
+            Bottom = GetSystemMetrics(1)
+        };
     }
 
     private void CloseNow()
@@ -240,23 +350,18 @@ public sealed partial class ReplayPlayerWindow : Window
 
     private void ReleaseMedia()
     {
-        if (_releasing) return;
-        _releasing = true;
-
         _pollTimer.Stop();
-        try { Media.Stop(); } catch { }
-        try { Media.Close(); } catch { }
-        try { Media.Source = null; } catch { }
+        _player.Shutdown();
     }
 
     private void UpdatePosition()
     {
-        if (_updatingUi || _seeking || !_mediaOpened) return;
+        if (_updatingUi) return;
 
         try
         {
-            double position = Media.Position.TotalSeconds;
-            double duration = Media.NaturalDuration.HasTimeSpan ? Media.NaturalDuration.TimeSpan.TotalSeconds : 0;
+            double position = _player.PositionSeconds;
+            double duration = _player.DurationSeconds;
             _updatingUi = true;
             SeekSlider.Maximum = Math.Max(0.1, duration);
             SeekSlider.Value = Math.Min(SeekSlider.Maximum, Math.Max(0, position));
@@ -270,18 +375,42 @@ public sealed partial class ReplayPlayerWindow : Window
         }
     }
 
+    private void UpdateVideoPosition()
+    {
+        if (_closed || VideoHost.VideoHandle == IntPtr.Zero) return;
+
+        double scaleX = 1;
+        double scaleY = 1;
+        try
+        {
+            PresentationSource? source = PresentationSource.FromVisual(VideoHost);
+            if (source?.CompositionTarget != null)
+            {
+                scaleX = source.CompositionTarget.TransformToDevice.M11;
+                scaleY = source.CompositionTarget.TransformToDevice.M22;
+            }
+        }
+        catch { }
+
+        int width = Math.Max(1, (int)Math.Round(VideoHost.ActualWidth * scaleX));
+        int height = Math.Max(1, (int)Math.Round(VideoHost.ActualHeight * scaleY));
+        _player.ResizeVideo(width, height);
+    }
+
+    private double TimeSliderValue() => _seeking ? SeekSlider.Value : _player.PositionSeconds;
+
     private void SeekSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_updatingUi || _seeking || !_mediaOpened) return;
-        Seek(e.NewValue);
+        if (_updatingUi || _seeking || _player.DurationSeconds <= 0) return;
+        _player.Seek(e.NewValue);
     }
 
     private void VolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_updatingUi) return;
         double value = double.IsNaN(e.NewValue) ? 0 : Math.Min(1, Math.Max(0, e.NewValue));
-        Media.Volume = value;
-        SetMuteGlyph(Media.IsMuted || value <= 0.001);
+        _player.SetVolume((float)value);
+        SetMuteGlyph(_muted || value <= 0.001);
     }
 
     private void SeekSlider_PreviewMouseDown(object sender, MouseButtonEventArgs e) => _seeking = true;
@@ -289,7 +418,7 @@ public sealed partial class ReplayPlayerWindow : Window
     {
         if (!_seeking) return;
         _seeking = false;
-        Seek(SeekSlider.Value);
+        _player.Seek(SeekSlider.Value);
     }
 
     private void SetPlayGlyph(bool playing, bool replay = false)
