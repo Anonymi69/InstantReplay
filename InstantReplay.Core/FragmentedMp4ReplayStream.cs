@@ -29,7 +29,7 @@ namespace InstantReplay.Core
         private const int TrunSampleCompositionOffsetPresent = 0x000800;
 
         private readonly object _sync = new object();
-        private readonly string _filePath;
+        private string _filePath;
         private readonly int _ringSeconds;
         private readonly long _byteBudget;
         private readonly List<byte> _pending = new List<byte>();
@@ -161,6 +161,10 @@ namespace InstantReplay.Core
             if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("Output path is required.", nameof(outputPath));
             if (secondsBack <= 0) throw new ArgumentOutOfRangeException(nameof(secondsBack));
 
+            var directory = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            var tempOutput = outputPath + ".part";
+
             Task? compaction;
             lock (_sync)
             {
@@ -193,7 +197,7 @@ namespace InstantReplay.Core
                 List<FragmentInfo> fragments;
                 Dictionary<uint, TrackInfo> trackInfos;
                 double duration;
-                string filePath;
+                FileStream source;
                 lock (_sync)
                 {
                     if (_disposed) throw new ObjectDisposedException(nameof(FragmentedMp4ReplayStream));
@@ -202,6 +206,8 @@ namespace InstantReplay.Core
 
                     // ScreenRecorderLib writes through a buffered FileStream. Flush before a
                     // second handle reads the ring, otherwise the tail can look truncated.
+                    // Open the source while holding the lock so a compaction cannot swap
+                    // and delete the file between the snapshot and the open.
                     _file.Flush();
                     initSegment = _initSegment.ToArray();
                     fragments = _fragments.Select(CloneFragment).ToList();
@@ -209,17 +215,13 @@ namespace InstantReplay.Core
                         .GroupBy(entry => entry.Key)
                         .ToDictionary(group => group.Key, group => group.Last().Value);
                     duration = _duration;
-                    filePath = _filePath;
+                    source = new FileStream(_filePath, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan);
                 }
 
-                var directory = Path.GetDirectoryName(Path.GetFullPath(outputPath));
-                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-
-                var tempOutput = outputPath + ".part";
                 try
                 {
-                    using (var source = new FileStream(filePath, FileMode.Open, FileAccess.Read,
-                               FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
+                    using (source)
                     using (var output = new FileStream(tempOutput, FileMode.Create, FileAccess.Write,
                                FileShare.None, 1024 * 1024, FileOptions.SequentialScan))
                     {
@@ -787,25 +789,29 @@ namespace InstantReplay.Core
             // thread so writing keeps up with capture while the copy runs.
             var snapshot = _fragments.ToList();
             var init = _initSegment.ToArray();
-            string compactPath = _filePath + ".compact-" + Guid.NewGuid().ToString("N");
+            string oldFilePath = _filePath;
+            string compactPath = oldFilePath + ".compact-" + Guid.NewGuid().ToString("N");
             _compacting = true;
             _compactionTask = Task.Run(() =>
-                CompactInBackground(compactPath, snapshotLength, snapshot, init, _generation));
+                CompactInBackground(compactPath, oldFilePath, snapshotLength, snapshot, init, _generation));
         }
 
-        private void CompactInBackground(string compactPath, long snapshotLength,
+        private void CompactInBackground(string compactPath, string oldFilePath, long snapshotLength,
             List<FragmentInfo> fragments, byte[] init, int generation)
         {
+            FileStream? compact = null;
+            FileStream? oldFile = null;
+            string? oldPathToDelete = null;
             try
             {
-                long prefixLength;
                 var copyBuffer = new byte[1024 * 1024];
                 var placements = new Dictionary<FragmentInfo, FragmentPlacement>();
-                using (var source = new FileStream(_filePath, FileMode.Open, FileAccess.Read,
-                           FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
-                using (var compact = new FileStream(compactPath, FileMode.CreateNew, FileAccess.ReadWrite,
+                using (var source = new FileStream(oldFilePath, FileMode.Open, FileAccess.Read,
                            FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
                 {
+                    compact = new FileStream(compactPath, FileMode.CreateNew, FileAccess.ReadWrite,
+                        FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan);
+
                     compact.Write(init, 0, init.Length);
                     int sequence = 1;
                     foreach (var fragment in fragments)
@@ -815,14 +821,86 @@ namespace InstantReplay.Core
                         placements[fragment] = new FragmentPlacement(start, compact.Position - start);
                     }
                     compact.Flush();
-                    prefixLength = compact.Length;
-                }
+                    long prefixLength = compact.Length;
+                    long copiedThrough = snapshotLength;
 
-                FinishCompaction(compactPath, snapshotLength, prefixLength, placements, generation);
+                    // Copy bytes written during the background pass in chunks without
+                    // holding the recorder write lock. Each pass snapshots only the file
+                    // length, so the final locked copy is bounded to a few hundred KB.
+                    for (int pass = 0; pass < 4; pass++)
+                    {
+                        long tailEnd;
+                        lock (_sync)
+                        {
+                            if (_disposed || generation != _generation) throw new OperationCanceledException();
+                            _file.Flush();
+                            tailEnd = _file.Length;
+                        }
+
+                        if (tailEnd <= copiedThrough) break;
+                        CopyBytes(source, compact, copiedThrough, tailEnd - copiedThrough, copyBuffer);
+                        copiedThrough = tailEnd;
+                        compact.Flush();
+
+                        long currentLength;
+                        lock (_sync) currentLength = _file.Length;
+                        if (currentLength - copiedThrough <= 256 * 1024) break;
+                    }
+
+                    // Final synchronization and handle swap. The lock is held only for the
+                    // small remaining tail copy plus pointer/metadata updates — never for
+                    // the full ring copy or file move.
+                    lock (_sync)
+                    {
+                        if (_disposed || generation != _generation) throw new OperationCanceledException();
+
+                        _file.Flush();
+                        long finalLength = _file.Length;
+                        if (finalLength > copiedThrough)
+                            CopyBytes(_file, compact, copiedThrough, finalLength - copiedThrough, copyBuffer);
+                        compact.Flush();
+
+                        long delta = compact.Length - snapshotLength;
+                        foreach (var fragment in _fragments)
+                        {
+                            if (placements.TryGetValue(fragment, out var placement))
+                            {
+                                fragment.SourceOffset = placement.Offset;
+                                fragment.Length = placement.Length;
+                                foreach (var track in fragment.Tracks)
+                                    track.BaseDataOffset = NewBaseOffset(fragment, track, placement.Offset, 0);
+                            }
+                            else if (fragment.SourceOffset >= snapshotLength)
+                            {
+                                fragment.SourceOffset += delta;
+                                foreach (var track in fragment.Tracks)
+                                {
+                                    bool basePresent = (track.TfhdFlags & TfhdBaseDataOffsetPresent) != 0;
+                                    bool baseIsMoof = (track.TfhdFlags & TfhdDefaultBaseIsMoof) != 0;
+                                    if (basePresent || baseIsMoof) track.BaseDataOffset += delta;
+                                }
+                            }
+                        }
+
+                        if (_pendingStart >= snapshotLength) _pendingStart += delta;
+
+                        oldFile = _file;
+                        oldPathToDelete = oldFilePath;
+                        _file = compact;
+                        _filePath = compactPath;
+                        _position = _file.Length;
+                        compact = null; // ownership transferred to the stream
+                        _compacting = false;
+                        _compactionTask = null;
+                    }
+
+                    oldFile?.Dispose();
+                    TryDeleteFile(oldPathToDelete);
+                }
             }
-            catch (Exception ex)
+            catch (OperationCanceledException)
             {
-                Logger.Warn($"[Ring] Background compaction failed: {ex.Message}");
+                compact?.Dispose();
                 TryDeleteFile(compactPath);
                 lock (_sync)
                 {
@@ -830,66 +908,16 @@ namespace InstantReplay.Core
                     _compactionTask = null;
                 }
             }
-        }
-
-        private void FinishCompaction(string compactPath, long snapshotLength, long prefixLength,
-            Dictionary<FragmentInfo, FragmentPlacement> placements, int generation)
-        {
-            lock (_sync)
+            catch (Exception ex)
             {
-                _compacting = false;
-                _compactionTask = null;
-
-                if (_disposed || generation != _generation)
+                Logger.Warn($"[Ring] Background compaction failed: {ex.Message}");
+                compact?.Dispose();
+                TryDeleteFile(compactPath);
+                lock (_sync)
                 {
-                    TryDeleteFile(compactPath);
-                    return;
+                    _compacting = false;
+                    _compactionTask = null;
                 }
-
-                _file.Flush();
-                long oldLength = _file.Length;
-                long tailLength = Math.Max(0, oldLength - snapshotLength);
-                long delta = prefixLength - snapshotLength;
-
-                // Bytes written while the background copy ran are already in the old file.
-                // Copy just that tail into the compacted file before swapping handles.
-                using (var compact = new FileStream(compactPath, FileMode.Open, FileAccess.Write,
-                           FileShare.Read, 1024 * 1024, FileOptions.SequentialScan))
-                {
-                    compact.Position = prefixLength;
-                    CopyBytes(_file, compact, snapshotLength, tailLength, new byte[1024 * 1024]);
-                    compact.Flush();
-                }
-
-                foreach (var fragment in _fragments)
-                {
-                    if (placements.TryGetValue(fragment, out var placement))
-                    {
-                        fragment.SourceOffset = placement.Offset;
-                        fragment.Length = placement.Length;
-                        foreach (var track in fragment.Tracks)
-                            track.BaseDataOffset = NewBaseOffset(fragment, track, placement.Offset, 0);
-                    }
-                    else if (fragment.SourceOffset >= snapshotLength)
-                    {
-                        fragment.SourceOffset += delta;
-                        foreach (var track in fragment.Tracks)
-                        {
-                            bool basePresent = (track.TfhdFlags & TfhdBaseDataOffsetPresent) != 0;
-                            bool baseIsMoof = (track.TfhdFlags & TfhdDefaultBaseIsMoof) != 0;
-                            if (basePresent || baseIsMoof) track.BaseDataOffset += delta;
-                        }
-                    }
-                }
-
-                if (_pendingStart >= snapshotLength) _pendingStart += delta;
-
-                _file.Dispose();
-                TryDeleteFile(_filePath);
-                File.Move(compactPath, _filePath);
-                _file = new FileStream(_filePath, FileMode.Open, FileAccess.ReadWrite,
-                    FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan);
-                _position = _file.Length;
             }
         }
 

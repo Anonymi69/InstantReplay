@@ -81,26 +81,28 @@ public sealed class RecorderEngine : IDisposable
 
         _engine.GetStatus(out bool buffering, out _, out _, out _, out _, out bool hasError,
             out _, out _, out _, out long healthTicks);
-        // ScreenRecorderLib only raises frame events when it actually produces a
-        // frame. A static desktop can therefore leave the frame heartbeat still
-        // even though the recorder reports that it is running. Treat a prolonged
-        // stall as recoverable instead of surfacing it as a red health error.
+        // ScreenRecorderLib only raises frame events when it actually produces a frame.
+        // A static desktop can leave the heartbeat unchanged for a long time even
+        // though the recorder is healthy, so the heartbeat is diagnostic only.
+        // Restart only on a real failure signal: recorder not buffering, an error
+        // callback, or a recorder status that is no longer Recording/Paused.
         bool active = buffering && !hasError && _engine.IsRecorderActive();
-        bool staleHeartbeat = active && healthTicks == Interlocked.Read(ref _lastHealthTicks);
 
         bool recover;
         lock (_lock)
         {
             if (!buffering || hasError)
             {
-                _lastHealthTicks = -1;
-                _noProgressPolls = 0;
+                _lastHealthTicks = healthTicks;
+                _noProgressPolls = 8;
                 recover = true;
             }
-            else if (!active || staleHeartbeat)
+            else if (!active)
             {
+                // Recorder status can briefly be Initializing right after start; require
+                // several consecutive unhealthy polls before restarting.
+                _lastHealthTicks = healthTicks;
                 recover = ++_noProgressPolls >= 8;
-                if (recover) _lastHealthTicks = -1;
             }
             else
             {
@@ -117,8 +119,15 @@ public sealed class RecorderEngine : IDisposable
     private void TriggerRecovery()
     {
         if (_recovering || !_armed || _specific || string.IsNullOrEmpty(_tempDir)) return;
+        long now = DateTime.UtcNow.Ticks;
+        if (now - Interlocked.Read(ref _lastRecoveryUtcTicks) < TimeSpan.FromSeconds(10).Ticks)
+        {
+            Logger.Debug("[Engine] Recovery suppressed by restart cooldown.");
+            return;
+        }
+
         _recovering = true;
-        Logger.Warn("[Engine] Capture stalled; restarting the recorder silently.");
+        Logger.Warn("[Engine] Capture failed; restarting the recorder silently.");
 
         _ = Task.Run(() =>
         {
