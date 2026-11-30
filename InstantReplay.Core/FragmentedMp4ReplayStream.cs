@@ -44,6 +44,7 @@ namespace InstantReplay.Core
         private bool _sawFirstMoof;
         private bool _disposed;
         private bool _compacting;
+        private bool _saving;
         private int _generation;
         private Task? _compactionTask;
 
@@ -160,36 +161,133 @@ namespace InstantReplay.Core
             if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("Output path is required.", nameof(outputPath));
             if (secondsBack <= 0) throw new ArgumentOutOfRangeException(nameof(secondsBack));
 
+            Task? compaction;
             lock (_sync)
             {
                 if (_disposed) throw new ObjectDisposedException(nameof(FragmentedMp4ReplayStream));
                 if (_fragments.Count == 0 || _initSegment.Length == 0)
                     throw new InvalidOperationException("No replay frames are available.");
 
-                // ScreenRecorderLib writes through a buffered FileStream. Flush before a
-                // second handle reads the ring, otherwise the tail can look truncated.
-                if (!_disposed) _file.Flush();
+                // Block new compactions and let an existing one finish before snapshotting.
+                // The recorder callback must be free to keep writing while we copy the clip.
+                _saving = true;
+                compaction = _compactionTask;
+            }
+
+            try
+            {
+                if (compaction != null && !compaction.IsCompleted)
+                {
+                    try
+                    {
+                        if (!compaction.Wait(TimeSpan.FromSeconds(10)))
+                            throw new IOException("Timed out waiting for replay buffer compaction.");
+                    }
+                    catch (AggregateException ex)
+                    {
+                        Logger.Warn($"[Ring] Previous compaction failed before save: {ex.InnerException?.Message ?? ex.Message}");
+                    }
+                }
+
+                byte[] initSegment;
+                List<FragmentInfo> fragments;
+                Dictionary<uint, TrackInfo> trackInfos;
+                double duration;
+                string filePath;
+                lock (_sync)
+                {
+                    if (_disposed) throw new ObjectDisposedException(nameof(FragmentedMp4ReplayStream));
+                    if (_fragments.Count == 0 || _initSegment.Length == 0)
+                        throw new InvalidOperationException("No replay frames are available.");
+
+                    // ScreenRecorderLib writes through a buffered FileStream. Flush before a
+                    // second handle reads the ring, otherwise the tail can look truncated.
+                    _file.Flush();
+                    initSegment = _initSegment.ToArray();
+                    fragments = _fragments.Select(CloneFragment).ToList();
+                    trackInfos = fragments.SelectMany(fragment => fragment.TrackInfos)
+                        .GroupBy(entry => entry.Key)
+                        .ToDictionary(group => group.Key, group => group.Last().Value);
+                    duration = _duration;
+                    filePath = _filePath;
+                }
 
                 var directory = Path.GetDirectoryName(Path.GetFullPath(outputPath));
                 if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
                 var tempOutput = outputPath + ".part";
-                using (var source = new FileStream(_filePath, FileMode.Open, FileAccess.Read,
-                           FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
-                using (var output = new FileStream(tempOutput, FileMode.Create, FileAccess.Write,
-                           FileShare.None, 1024 * 1024, FileOptions.SequentialScan))
+                try
                 {
-                    WriteReplayCore(source, output, secondsBack);
-                }
+                    using (var source = new FileStream(filePath, FileMode.Open, FileAccess.Read,
+                               FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
+                    using (var output = new FileStream(tempOutput, FileMode.Create, FileAccess.Write,
+                               FileShare.None, 1024 * 1024, FileOptions.SequentialScan))
+                    {
+                        WriteReplayCore(source, output, secondsBack, initSegment, fragments, trackInfos, duration);
+                    }
 
-                if (File.Exists(outputPath)) File.Delete(outputPath);
-                File.Move(tempOutput, outputPath);
+                    if (File.Exists(outputPath)) File.Delete(outputPath);
+                    File.Move(tempOutput, outputPath);
+                }
+                catch
+                {
+                    TryDeleteFile(tempOutput);
+                    throw;
+                }
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _saving = false;
+                    if (_pending.Count == 0) CompactIfNeeded();
+                }
             }
         }
 
-        private void WriteReplayCore(FileStream source, FileStream output, double secondsBack)
+        private static FragmentInfo CloneFragment(FragmentInfo fragment)
         {
-            double target = Math.Max(0, _duration - secondsBack);
+            var copy = new FragmentInfo
+            {
+                SourceOffset = fragment.SourceOffset,
+                Length = fragment.Length,
+                MoofLength = fragment.MoofLength,
+                MdatHeaderSize = fragment.MdatHeaderSize,
+                StartTime = fragment.StartTime,
+                EndTime = fragment.EndTime,
+                Duration = fragment.Duration,
+                TrackInfos = new Dictionary<uint, TrackInfo>(fragment.TrackInfos),
+            };
+            foreach (var track in fragment.Tracks)
+            {
+                copy.Tracks.Add(new TrackFragmentInfo
+                {
+                    TrackId = track.TrackId,
+                    TfhdFlags = track.TfhdFlags,
+                    TrunFlags = track.TrunFlags,
+                    TrunVersion = track.TrunVersion,
+                    BaseDataOffset = track.BaseDataOffset,
+                    DataOffset = track.DataOffset,
+                    Timescale = track.Timescale,
+                    DurationSeconds = track.DurationSeconds,
+                    Samples = track.Samples.Select(sample => new SampleInfo
+                    {
+                        Duration = sample.Duration,
+                        Size = sample.Size,
+                        Flags = sample.Flags,
+                        CompositionOffset = sample.CompositionOffset,
+                    }).ToList(),
+                });
+            }
+            return copy;
+        }
+
+        private static void WriteReplayCore(FileStream source, FileStream output, double secondsBack,
+            byte[] initSegment, List<FragmentInfo> fragments,
+            IReadOnlyDictionary<uint, TrackInfo> trackInfos, double duration)
+        {
+            var copyBuffer = new byte[1024 * 1024];
+            double target = Math.Max(0, duration - secondsBack);
             int chosenFragment = -1;
             int chosenSample = -1;
             double chosenTime = target;
@@ -197,10 +295,10 @@ namespace InstantReplay.Core
             int firstSyncSample = -1;
             double firstSyncTime = 0;
 
-            for (int fi = 0; fi < _fragments.Count; fi++)
+            for (int fi = 0; fi < fragments.Count; fi++)
             {
-                var fragment = _fragments[fi];
-                var video = fragment.Tracks.FirstOrDefault(t => IsVideo(t.TrackId));
+                var fragment = fragments[fi];
+                var video = fragment.Tracks.FirstOrDefault(t => IsVideo(t.TrackId, trackInfos));
                 if (video == null) continue;
 
                 double sampleStart = fragment.StartTime;
@@ -243,24 +341,24 @@ namespace InstantReplay.Core
                 }
                 else
                 {
-                    for (int fi = 0; fi < _fragments.Count; fi++)
+                    for (int fi = 0; fi < fragments.Count; fi++)
                     {
-                        var fragment = _fragments[fi];
+                        var fragment = fragments[fi];
                         if (fragment.EndTime >= target) { chosenFragment = fi; break; }
                     }
 
                     if (chosenFragment < 0) chosenFragment = 0;
                     chosenSample = 0;
-                    chosenTime = _fragments[chosenFragment].StartTime;
+                    chosenTime = fragments[chosenFragment].StartTime;
                 }
             }
 
-            output.Write(_initSegment, 0, _initSegment.Length);
+            output.Write(initSegment, 0, initSegment.Length);
             int sequence = 1;
 
-            for (int fi = chosenFragment; fi < _fragments.Count; fi++)
+            for (int fi = chosenFragment; fi < fragments.Count; fi++)
             {
-                var fragment = _fragments[fi];
+                var fragment = fragments[fi];
                 var drops = new int[fragment.Tracks.Count];
 
                 if (fi == chosenFragment)
@@ -268,7 +366,7 @@ namespace InstantReplay.Core
                     for (int ti = 0; ti < fragment.Tracks.Count; ti++)
                     {
                         var track = fragment.Tracks[ti];
-                        if (IsVideo(track.TrackId))
+                        if (IsVideo(track.TrackId, trackInfos))
                         {
                             drops[ti] = Math.Min(chosenSample, track.Samples.Count);
                         }
@@ -291,7 +389,7 @@ namespace InstantReplay.Core
                     }
                 }
 
-                WriteFragment(source, output, fragment, drops, ref sequence, false);
+                WriteFragment(source, output, fragment, drops, ref sequence, false, copyBuffer);
             }
         }
 
@@ -549,8 +647,8 @@ namespace InstantReplay.Core
             return fragment;
         }
 
-        private void WriteFragment(FileStream source, FileStream output, FragmentInfo fragment,
-            int[]? drops, ref int sequence, bool updateMetadata)
+        private static void WriteFragment(FileStream source, FileStream output, FragmentInfo fragment,
+            int[]? drops, ref int sequence, bool updateMetadata, byte[] copyBuffer)
         {
             long outputStart = output.Position;
             var moof = new byte[fragment.MoofLength];
@@ -647,7 +745,6 @@ namespace InstantReplay.Core
 
             output.Write(mdatHeader, 0, mdatHeader.Length);
 
-            var copyBuffer = new byte[1024 * 1024];
             foreach (var plan in plans)
             {
                 long sourceOffset = plan.SourceOffset;
@@ -667,7 +764,7 @@ namespace InstantReplay.Core
 
         private void CompactIfNeeded()
         {
-            if (_fragments.Count < 2 || _compacting || _disposed) return;
+            if (_fragments.Count < 2 || _compacting || _saving || _disposed) return;
 
             double keepSeconds = _ringSeconds + 2.0;
             while (_fragments.Count > 1 && _duration - _fragments[0].StartTime > keepSeconds)
@@ -702,6 +799,7 @@ namespace InstantReplay.Core
             try
             {
                 long prefixLength;
+                var copyBuffer = new byte[1024 * 1024];
                 var placements = new Dictionary<FragmentInfo, FragmentPlacement>();
                 using (var source = new FileStream(_filePath, FileMode.Open, FileAccess.Read,
                            FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
@@ -713,7 +811,7 @@ namespace InstantReplay.Core
                     foreach (var fragment in fragments)
                     {
                         long start = compact.Position;
-                        WriteFragment(source, compact, fragment, null, ref sequence, false);
+                        WriteFragment(source, compact, fragment, null, ref sequence, false, copyBuffer);
                         placements[fragment] = new FragmentPlacement(start, compact.Position - start);
                     }
                     compact.Flush();
@@ -806,10 +904,11 @@ namespace InstantReplay.Core
             _sawFirstMoof = false;
         }
 
-        private bool IsVideo(uint trackId)
+        private bool IsVideo(uint trackId) => IsVideo(trackId, _tracks);
+
+        private static bool IsVideo(uint trackId, IReadOnlyDictionary<uint, TrackInfo> tracks)
         {
-            TrackInfo info;
-            return _tracks.TryGetValue(trackId, out info) &&
+            return tracks.TryGetValue(trackId, out TrackInfo? info) &&
                    string.Equals(info.HandlerType, "vide", StringComparison.OrdinalIgnoreCase);
         }
 

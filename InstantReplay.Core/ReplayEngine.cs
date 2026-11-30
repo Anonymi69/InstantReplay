@@ -47,6 +47,10 @@ public sealed class ReplayEngine : IDisposable
     private long _audioGotFrames;
     private long _lastFrameTimestamp;
     private long _healthHeartbeat;
+    private int _hardwareFailureCount;
+    private int _lastConfiguredPreference = int.MinValue;
+    private volatile bool _hardwareEncoderActive;
+    private volatile bool _hardwareFallbackLogged;
 
     public ReplayEngine()
     {
@@ -78,6 +82,15 @@ public sealed class ReplayEngine : IDisposable
         {
             if (_recorder != null && _isBuffering && !_hasError) return true;
 
+            int requestedPreference = preference | encoderOptions;
+            if (_lastConfiguredPreference != requestedPreference)
+            {
+                // The user changed encoder settings: give hardware encoding another chance.
+                Interlocked.Exchange(ref _hardwareFailureCount, 0);
+                _hardwareFallbackLogged = false;
+                _lastConfiguredPreference = requestedPreference;
+            }
+
             config = new StartConfig
             {
                 MonitorIndex = monitorIndex,
@@ -85,7 +98,7 @@ public sealed class ReplayEngine : IDisposable
                 Fps = Compat.Clamp(fps, 15, 240),
                 BitrateKbps = Math.Max(1, bitrateKbps),
                 CaptureAudio = captureAudio,
-                Preference = preference | encoderOptions,
+                Preference = requestedPreference,
                 Method = method,
                 CaptureMic = captureMic,
                 MicDevice = (micDevice ?? "").Trim(),
@@ -107,6 +120,22 @@ public sealed class ReplayEngine : IDisposable
         // stops or disposes; UI status polls need _opLock to stay responsive.
         lock (_startLock)
         {
+            if ((config.Preference & PreferenceHardware) != 0 &&
+                Volatile.Read(ref _hardwareFailureCount) >= 2)
+            {
+                config = config with
+                {
+                    Preference = (config.Preference & ~(PreferenceHardware | (1 << 11) | (0x3 << 15))) |
+                                 (0x2 << 15) | (int)EncoderPreference.MfSoftware,
+                };
+                if (!_hardwareFallbackLogged)
+                {
+                    Logger.Warn("[Encoder] Hardware encoder failed repeatedly; using software H.264 for this session.");
+                    _hardwareFallbackLogged = true;
+                }
+            }
+
+            _hardwareEncoderActive = (config.Preference & PreferenceHardware) != 0;
             StopCore();
 
             lock (_opLock)
@@ -308,8 +337,12 @@ public sealed class ReplayEngine : IDisposable
     private static void ApplyAudio(StartConfig config, AudioOptions audio)
     {
         bool appAudio = (config.CaptureOptions & ApplicationLocalAudio) != 0;
-        bool systemAudio = config.CaptureAudio && !appAudio;
-        audio.IsAudioEnabled = systemAudio || config.CaptureMic;
+        // Per-process audio only makes sense when a specific window is being captured.
+        // With display capture there is no target window, so fall back to system loopback;
+        // otherwise enabling app-local audio silently disabled all audio.
+        bool appAudioAvailable = appAudio && config.TargetWindow != IntPtr.Zero;
+        bool systemAudio = config.CaptureAudio && !appAudioAvailable;
+        audio.IsAudioEnabled = systemAudio || appAudioAvailable || config.CaptureMic;
         audio.Bitrate = AudioBitrateFromKbps(AudioBitrateKbps(config.CaptureOptions));
         audio.Channels = AudioChannels.Stereo;
         audio.MasterVolume = 1f;
@@ -334,11 +367,14 @@ public sealed class ReplayEngine : IDisposable
         {
             audio.AudioSources.Add(BuildMicrophoneSource(config.MicDevice));
         }
-        else if (appAudio && config.TargetWindow != IntPtr.Zero)
+        else if (appAudioAvailable)
         {
             int pid = ProcessIdFromWindow(config.TargetWindow);
             if (pid > 0) audio.AudioSources.Add(new ProcessAudioSource(pid));
         }
+
+        Logger.Debug($"[Audio] sources={audio.AudioSources.Count}, enabled={audio.IsAudioEnabled}, " +
+                     $"system={systemAudio}, app={appAudioAvailable}, mic={config.CaptureMic}");
     }
 
     private static AudioSourceBase BuildMicrophoneSource(string requested)
@@ -367,6 +403,13 @@ public sealed class ReplayEngine : IDisposable
     {
         int index = (int)((options >> 8) & 0x3);
         return new[] { 96, 128, 160, 192 }[Math.Max(0, Math.Min(3, index))];
+    }
+
+    private static bool IsHardwareEncoderFailure(string message)
+    {
+        return message.IndexOf("hardware encoding", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               message.IndexOf("0xc00d36b5", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               message.IndexOf("video encoder", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     private static string CodecName(int preference)
@@ -444,6 +487,13 @@ public sealed class ReplayEngine : IDisposable
                 ? "ScreenRecorderLib recording failed."
                 : args.Error;
             Logger.Error($"[Engine] Recording failed: {LastStartError}");
+
+            if (_hardwareEncoderActive && IsHardwareEncoderFailure(LastStartError))
+            {
+                int failures = Interlocked.Increment(ref _hardwareFailureCount);
+                if (failures == 2)
+                    Logger.Warn("[Encoder] Hardware encoder is unstable; the next restart will use software H.264.");
+            }
         };
         recorder.OnRecordingComplete += (_, _) =>
         {

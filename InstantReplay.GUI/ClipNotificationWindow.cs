@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using InstantReplay.GUI.Playback;
 using InstantReplay.GUI.Helpers;
 using InstantReplay.Services;
 
@@ -496,34 +497,14 @@ public sealed class ClipNotificationWindow : Window
 
     public static int RecordedSeconds(string? path, int fallback)
     {
-        try
+        if (path is { } candidate && !string.IsNullOrWhiteSpace(candidate))
         {
-            using var stream = File.OpenRead(path!);
-            using var reader = new BinaryReader(stream);
-            uint U32() => System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(reader.ReadBytes(4));
-            ulong U64() => System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(reader.ReadBytes(8));
-            long end = stream.Length;
-            while (stream.Position + 8 <= end)
-            {
-                long start = stream.Position;
-                ulong length = U32(); string type = System.Text.Encoding.ASCII.GetString(reader.ReadBytes(4));
-                if (length == 1) length = U64();
-                if (length == 0) length = (ulong)(end - start);
-                if (length < (ulong)(stream.Position - start) || length > (ulong)(end - start)) break;
-                if (type == "moov") { end = start + (long)length; continue; }
-                if (type == "mvhd")
-                {
-                    int version = reader.ReadByte(); stream.Position += 3;
-                    if (version != 0 && version != 1) break;
-                    stream.Position += version == 1 ? 16 : 8;
-                    uint timescale = U32(); ulong duration = version == 1 ? U64() : U32();
-                    if (timescale == 0) break;
-                    return (int)Compat.Clamp(Math.Round((double)duration / timescale), 1, int.MaxValue);
-                }
-                stream.Position = start + (long)length;
-            }
+            // ScreenRecorderLib writes fragmented MP4: mvhd.duration is zero and the
+            // real length lives in trun sample durations. The shared reader handles both.
+            double seconds = Mp4DurationReader.TryReadSeconds(candidate);
+            if (seconds > 0)
+                return (int)Math.Max(1, Math.Min(int.MaxValue, Math.Round(seconds)));
         }
-        catch (Exception ex) { Logger.Debug($"Clip duration metadata unavailable: {ex.Message}"); }
         return Math.Max(1, fallback);
     }
 }
