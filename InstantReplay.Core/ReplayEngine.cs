@@ -461,14 +461,18 @@ public sealed class ReplayEngine : IDisposable
 
         if (recorder != null)
         {
+            Logger.Debug("[Engine] StopCore: stopping recorder.");
             try { recorder.Stop(); }
             catch (Exception ex) { Logger.Warn($"[Engine] Stop failed: {ex.Message}"); }
+            Logger.Debug("[Engine] StopCore: recorder stopped; disposing.");
             try { recorder.Dispose(); }
             catch { }
+            Logger.Debug("[Engine] StopCore: recorder disposed.");
         }
 
         if (ring != null) RetireStream(ring);
         DisposeRetiredStreamsIfIdle();
+        Logger.Debug("[Engine] StopCore: cleanup complete.");
         Logger.Info("[Engine] Buffering stopped");
     }
 
@@ -595,6 +599,24 @@ public sealed class ReplayEngine : IDisposable
                 foreach (var job in _saveJobs.Values)
                     progress = Math.Max(progress, job.Progress);
                 return progress;
+            }
+        }
+    }
+
+    public bool IsRecorderActive()
+    {
+        lock (_opLock)
+        {
+            var recorder = _recorder;
+            if (recorder == null || !_isBuffering || _hasError) return false;
+            try
+            {
+                return recorder.Status == RecorderStatus.Recording ||
+                       (_paused && recorder.Status == RecorderStatus.Paused);
+            }
+            catch
+            {
+                return false;
             }
         }
     }

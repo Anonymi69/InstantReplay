@@ -35,6 +35,8 @@ public sealed class RecorderEngine : IDisposable
 
     private long _lastHealthTicks = -1;
     private int _noProgressPolls;
+    private string _tempDir = "";
+    private volatile bool _recovering;
     private string _activeKey = "";
     private string? _pendingKey;
     private DateTime _pendingKeySince;
@@ -58,12 +60,11 @@ public sealed class RecorderEngine : IDisposable
     {
         get
         {
-            lock (_lock)
-            {
-                _engine.GetStatus(out bool buffering, out _, out _, out _, out _, out _,
-                    out _, out _, out _, out _);
-                return buffering || _armed;
-            }
+            // Do not hold _lock while calling into the engine: Start() takes
+            // _opLock before _lock, so the opposite order here could deadlock.
+            _engine.GetStatus(out bool buffering, out _, out _, out _, out _, out _,
+                out _, out _, out _, out _);
+            return buffering || _armed;
         }
     }
 
@@ -74,39 +75,74 @@ public sealed class RecorderEngine : IDisposable
 
     public bool IsBufferHealthy()
     {
+        if (_recovering) return true;
+
+        _engine.GetStatus(out bool buffering, out _, out _, out _, out _, out bool hasError,
+            out _, out _, out _, out long healthTicks);
+        // ScreenRecorderLib only raises frame events when it actually produces a
+        // frame. A static desktop can therefore leave the frame heartbeat still
+        // even though the recorder reports that it is running. Treat a prolonged
+        // stall as recoverable instead of surfacing it as a red health error.
+        bool active = buffering && !hasError && _engine.IsRecorderActive();
+        bool staleHeartbeat = active && healthTicks == Interlocked.Read(ref _lastHealthTicks);
+
+        bool recover;
         lock (_lock)
         {
-            _engine.GetStatus(out bool buffering, out _, out _, out _, out _, out bool hasError,
-                out _, out _, out _, out long healthTicks);
-            if (!buffering)
+            if (!buffering || hasError)
             {
                 _lastHealthTicks = -1;
                 _noProgressPolls = 0;
-                return false;
+                recover = true;
             }
-            if (hasError) return false;
-
-            if (_lastHealthTicks < 0)
+            else if (!active || staleHeartbeat)
             {
-                _lastHealthTicks = healthTicks;
-                return true;
+                recover = ++_noProgressPolls >= 8;
+                if (recover) _lastHealthTicks = -1;
             }
-
-            if (healthTicks != _lastHealthTicks)
+            else
             {
                 _lastHealthTicks = healthTicks;
                 _noProgressPolls = 0;
-                return true;
+                recover = false;
             }
-
-            if (++_noProgressPolls >= 8)
-            {
-                _lastHealthTicks = -1;
-                return false;
-            }
-
-            return true;
         }
+
+        if (recover) TriggerRecovery();
+        return true;
+    }
+
+    private void TriggerRecovery()
+    {
+        if (_recovering || !_armed || _specific || string.IsNullOrEmpty(_tempDir)) return;
+        _recovering = true;
+        Logger.Warn("[Engine] Capture stalled; restarting the recorder silently.");
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                lock (_opLock)
+                {
+                    if (!_armed) return;
+                    if (Restart(_tempDir))
+                        Logger.Info("[Engine] Capture recovered after restart.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Capture recovery failed", ex);
+            }
+            finally
+            {
+                lock (_lock)
+                {
+                    _lastHealthTicks = -1;
+                    _noProgressPolls = 0;
+                }
+                _recovering = false;
+            }
+        });
     }
 
     public List<string> EnumerateMicrophones()
@@ -178,6 +214,7 @@ public sealed class RecorderEngine : IDisposable
     {
         lock (_opLock)
         {
+            _tempDir = tempDir ?? "";
             lock (_lock)
             {
                 if (IsRunning)

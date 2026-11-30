@@ -80,7 +80,8 @@ public partial class MainWindow
         InstallUpdateButton.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
         InstallUpdateButton.IsEnabled = !_updateBusy && state.Error is null;
         ReleaseNotesCard.Visibility = state.Release is not null && available ? Visibility.Visible : Visibility.Collapsed;
-        UpdateReleaseNotes.Text = string.IsNullOrWhiteSpace(state.Release?.Notes) ? "No release notes were provided." : state.Release.Notes;
+        string? notes = state.Release?.Notes;
+        UpdateReleaseNotes.Text = string.IsNullOrWhiteSpace(notes) ? "No release notes were provided." : notes!;
         LastUpdateCheckLabel.Text = state.LastAttemptUtc == DateTimeOffset.MinValue ? "Not checked yet" : $"Last checked {state.LastAttemptUtc.ToLocalTime():g}";
         UpdateStatusBar.IsOpen = _updateMessage is not null || state.Error is not null;
         UpdateStatusBar.Severity = _updateMessage is not null ? (_updateMessageIsError ? InfoBarSeverity.Error : InfoBarSeverity.Informational) : InfoBarSeverity.Error;

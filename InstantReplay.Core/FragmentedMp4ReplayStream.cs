@@ -913,6 +913,7 @@ namespace InstantReplay.Core
 
                 if (compaction != null)
                 {
+                    Logger.Debug("[Ring] Waiting up to 2s for background compaction before dispose.");
                     try { compaction.Wait(TimeSpan.FromSeconds(2)); }
                     catch { }
                 }

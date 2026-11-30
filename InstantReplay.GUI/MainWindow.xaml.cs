@@ -3381,7 +3381,7 @@ internal static class FolderPicker
             if (!string.IsNullOrWhiteSpace(initialFolder) && Directory.Exists(initialFolder))
             {
                 Guid iid = typeof(IShellItem).GUID;
-                if (SHCreateItemFromParsingName(initialFolder, IntPtr.Zero, ref iid, out IShellItem start) == 0)
+                if (SHCreateItemFromParsingName(initialFolder!, IntPtr.Zero, ref iid, out IShellItem start) == 0)
                     dialog.SetFolder(start);
             }
 
