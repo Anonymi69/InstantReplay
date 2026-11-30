@@ -209,6 +209,8 @@ namespace
         std::map<std::tuple<DXGI_FORMAT, int, int, int, int>, std::shared_ptr<GpuConverter>> converters;
         std::vector<FreeTexture> freeTextures;
         size_t freeBytes = 0;
+        ComPtr<ID3D11Texture2D> readbackStaging;
+        D3D11_TEXTURE2D_DESC readbackDesc{};
 
         std::shared_ptr<GpuConverter> GetConverterLocked(DXGI_FORMAT sourceFormat,
                                                          int srcW, int srcH, int outW, int outH);
@@ -227,15 +229,95 @@ namespace
         int height = 0;
         std::vector<uint8_t> nv12;
         std::shared_ptr<GpuTexture> gpu;
+        uint64_t diskOffset = 0;
+        size_t diskBytes = 0;
+        bool onDisk = false;
 
         bool IsGpu() const noexcept { return gpu && gpu->texture; }
     };
 
     size_t FrameBytes(const VideoFrame &frame)
     {
+        if (frame.onDisk)
+            return 0;
         return frame.IsGpu() ? static_cast<size_t>(frame.width) * frame.height * 3 / 2
                              : frame.nv12.size();
     }
+
+    bool ReadFileAt(HANDLE file, uint64_t offset, void *data, size_t bytes) noexcept
+    {
+        if (file == INVALID_HANDLE_VALUE || !data)
+            return false;
+        OVERLAPPED overlapped{};
+        overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+        overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        DWORD read = 0;
+        const DWORD want = static_cast<DWORD>(bytes);
+        return ReadFile(file, data, want, &read, &overlapped) && read == want;
+    }
+
+    bool WriteFileAt(HANDLE file, uint64_t offset, const void *data, size_t bytes) noexcept
+    {
+        if (file == INVALID_HANDLE_VALUE || !data)
+            return false;
+        OVERLAPPED overlapped{};
+        overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+        overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        DWORD written = 0;
+        const DWORD want = static_cast<DWORD>(bytes);
+        return WriteFile(file, data, want, &written, &overlapped) && written == want;
+    }
+
+    // A replay batch keeps frame metadata (and live GPU textures) in memory and
+    // reads spilled frames from disk only when the encoder asks for them. This
+    // lets a 60s replay survive without pinning gigabytes of NV12 in RAM.
+    struct FrameBatch
+    {
+        std::vector<VideoFrame> frames;
+        HANDLE diskFile = INVALID_HANDLE_VALUE;
+
+        FrameBatch() = default;
+        FrameBatch(const FrameBatch &) = delete;
+        FrameBatch &operator=(const FrameBatch &) = delete;
+        FrameBatch(FrameBatch &&other) noexcept
+            : frames(std::move(other.frames)), diskFile(other.diskFile)
+        {
+            other.diskFile = INVALID_HANDLE_VALUE;
+        }
+        FrameBatch &operator=(FrameBatch &&other) noexcept
+        {
+            if (this != &other)
+            {
+                if (diskFile != INVALID_HANDLE_VALUE)
+                    CloseHandle(diskFile);
+                frames = std::move(other.frames);
+                diskFile = other.diskFile;
+                other.diskFile = INVALID_HANDLE_VALUE;
+            }
+            return *this;
+        }
+        ~FrameBatch()
+        {
+            if (diskFile != INVALID_HANDLE_VALUE)
+                CloseHandle(diskFile);
+        }
+
+        size_t Count() const noexcept { return frames.size(); }
+        const VideoFrame &Meta(size_t i) const { return frames[i]; }
+
+        VideoFrame Load(size_t i) const
+        {
+            VideoFrame frame = frames[i];
+            if (!frame.onDisk || frame.diskBytes == 0 || diskFile == INVALID_HANDLE_VALUE)
+                return frame;
+
+            frame.nv12.resize(frame.diskBytes);
+            if (!ReadFileAt(diskFile, frame.diskOffset, frame.nv12.data(), frame.diskBytes))
+                frame.nv12.clear();
+            frame.onDisk = false;
+            return frame;
+        }
+    };
 
     struct AudioBlock
     {
@@ -396,7 +478,11 @@ namespace
         std::mutex ringMutex;
         std::deque<VideoFrame> ring;
         size_t ringBytes = 0;
+        size_t ringByteBudget = kRingByteBudget;
         size_t maxRingFrames = 600;
+        std::wstring ringFilePath;
+        HANDLE ringFile = INVALID_HANDLE_VALUE;
+        uint64_t ringFileOffset = 0;
 
         std::mutex audioMutex;
         std::deque<AudioBlock> systemAudio;
@@ -472,18 +558,178 @@ namespace
         engine->micAudio.push_back(std::move(block));
     }
 
+    void CloseRingFile(Engine *engine)
+    {
+        if (engine->ringFile != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(engine->ringFile);
+            engine->ringFile = INVALID_HANDLE_VALUE;
+        }
+        if (!engine->ringFilePath.empty())
+        {
+            DeleteFileW(engine->ringFilePath.c_str());
+            engine->ringFilePath.clear();
+        }
+        engine->ringFileOffset = 0;
+    }
+
+    bool EnsureRingFile(Engine *engine)
+    {
+        CloseRingFile(engine);
+        wchar_t tempPath[MAX_PATH]{};
+        if (!GetTempPathW(MAX_PATH, tempPath))
+            return false;
+        static std::atomic<uint64_t> counter{0};
+        const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
+        engine->ringFilePath = std::wstring(tempPath) + L"ir_ring_" +
+                               std::to_wstring(GetCurrentProcessId()) + L"_" +
+                               std::to_wstring(id) + L".dat";
+        engine->ringFile = CreateFileW(engine->ringFilePath.c_str(),
+                                       GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr,
+                                       CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN,
+                                       nullptr);
+        if (engine->ringFile == INVALID_HANDLE_VALUE)
+        {
+            engine->ringFilePath.clear();
+            return false;
+        }
+        engine->ringFileOffset = 0;
+        return true;
+    }
+
+    bool SpillFrame(Engine *engine, VideoFrame &frame)
+    {
+        if (engine->ringFile == INVALID_HANDLE_VALUE || frame.onDisk)
+            return false;
+        const size_t memoryBytes = FrameBytes(frame);
+        if (frame.IsGpu())
+        {
+            if (!engine->gpu)
+                return false;
+            if (FAILED(engine->gpu->Readback(*frame.gpu, frame.nv12)))
+                return false;
+        }
+        if (frame.nv12.empty())
+            return false;
+
+        const uint64_t offset = engine->ringFileOffset;
+        if (!WriteFileAt(engine->ringFile, offset, frame.nv12.data(), frame.nv12.size()))
+            return false;
+
+        frame.diskOffset = offset;
+        frame.diskBytes = frame.nv12.size();
+        frame.onDisk = true;
+        engine->ringFileOffset += frame.diskBytes;
+        frame.gpu.reset();
+        frame.nv12.clear();
+        frame.nv12.shrink_to_fit();
+        engine->ringBytes -= std::min(memoryBytes, engine->ringBytes);
+        return true;
+    }
+
+    // Keep the backing file close to the size of one replay window. Older
+    // frames that are no longer in the ring are dropped; saved jobs hold their
+    // own duplicated handle, so deleting this file here is safe for them.
+    void CompactRingFile(Engine *engine)
+    {
+        if (engine->ringFile == INVALID_HANDLE_VALUE)
+            return;
+
+        wchar_t tempPath[MAX_PATH]{};
+        if (!GetTempPathW(MAX_PATH, tempPath))
+            return;
+        static std::atomic<uint64_t> counter{0};
+        const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
+        const std::wstring newPath = std::wstring(tempPath) + L"ir_ring_" +
+                                     std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                     std::to_wstring(id) + L".dat";
+        HANDLE newFile = CreateFileW(newPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (newFile == INVALID_HANDLE_VALUE)
+            return;
+
+        uint64_t newOffset = 0;
+        bool ok = true;
+        std::vector<uint8_t> buffer;
+        for (auto &frame : engine->ring)
+        {
+            if (!frame.onDisk || frame.diskBytes == 0)
+                continue;
+            buffer.resize(frame.diskBytes);
+            if (!ReadFileAt(engine->ringFile, frame.diskOffset, buffer.data(), buffer.size()) ||
+                !WriteFileAt(newFile, newOffset, buffer.data(), buffer.size()))
+            {
+                ok = false;
+                break;
+            }
+            frame.diskOffset = newOffset;
+            newOffset += frame.diskBytes;
+        }
+
+        if (!ok)
+        {
+            CloseHandle(newFile);
+            DeleteFileW(newPath.c_str());
+            return;
+        }
+
+        const std::wstring oldPath = engine->ringFilePath;
+        const HANDLE oldFile = engine->ringFile;
+        engine->ringFile = newFile;
+        engine->ringFilePath = newPath;
+        engine->ringFileOffset = newOffset;
+        CloseHandle(oldFile);
+        if (!oldPath.empty())
+            DeleteFileW(oldPath.c_str());
+    }
+
     void AppendVideo(Engine *engine, VideoFrame frame)
     {
         std::lock_guard<std::mutex> lock(engine->ringMutex);
         const size_t bytes = FrameBytes(frame);
+
+        // Keep a full duration window by spilling old frames to disk instead
+        // of throwing them away when the in-memory budget is reached.
         const size_t maxFrames = std::max<size_t>(2, engine->maxRingFrames);
-        while (!engine->ring.empty() &&
-               (engine->ringBytes + bytes > kRingByteBudget || engine->ring.size() >= maxFrames))
+        while (engine->ring.size() >= maxFrames)
         {
-            engine->ringBytes -= FrameBytes(engine->ring.front());
+            auto &oldest = engine->ring.front();
+            if (!oldest.onDisk)
+                engine->ringBytes -= FrameBytes(oldest);
             engine->ring.pop_front();
             engine->dropped.fetch_add(1, std::memory_order_relaxed);
         }
+
+        while (!engine->ring.empty() && engine->ringBytes + bytes > engine->ringByteBudget)
+        {
+            auto spillable = engine->ring.end();
+            for (auto it = engine->ring.begin(); it != engine->ring.end(); ++it)
+            {
+                if (!it->onDisk && (it->IsGpu() || !it->nv12.empty()))
+                {
+                    spillable = it;
+                    break;
+                }
+            }
+            if (spillable == engine->ring.end())
+                break;
+            if (!SpillFrame(engine, *spillable))
+            {
+                engine->ringBytes -= FrameBytes(*spillable);
+                engine->ring.erase(spillable);
+                engine->dropped.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        if (engine->ringFile != INVALID_HANDLE_VALUE &&
+            engine->ringFileOffset > static_cast<uint64_t>(engine->ringByteBudget) * 2)
+            CompactRingFile(engine);
+
         engine->ringBytes += bytes;
         engine->ring.push_back(std::move(frame));
     }
@@ -891,7 +1137,7 @@ namespace
         uint8_t *yPlane = out.data();
         uint8_t *uvPlane = yPlane + static_cast<size_t>(outW) * outH;
 
-        const bool bt709 = srcH >= 720;
+        const bool bt709 = outH >= 720;
         const double kr = bt709 ? 0.2126 : 0.299;
         const double kb = bt709 ? 0.0722 : 0.114;
         const double kg = 1.0 - kr - kb;
@@ -1169,13 +1415,18 @@ namespace
         stagingDesc.Usage = D3D11_USAGE_STAGING;
         stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
-        ComPtr<ID3D11Texture2D> staging;
-        if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf())))
-            return E_FAIL;
-        context->CopyResource(staging.Get(), source.texture.Get());
+        if (!readbackStaging || readbackDesc.Width != stagingDesc.Width ||
+            readbackDesc.Height != stagingDesc.Height)
+        {
+            readbackStaging.Reset();
+            if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, readbackStaging.GetAddressOf())))
+                return E_FAIL;
+            readbackDesc = stagingDesc;
+        }
+        context->CopyResource(readbackStaging.Get(), source.texture.Get());
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        if (FAILED(context->Map(readbackStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
             return E_FAIL;
 
         const size_t lumaBytes = static_cast<size_t>(source.width) * source.height;
@@ -1190,7 +1441,7 @@ namespace
             std::memcpy(uvDst + static_cast<size_t>(row) * source.width,
                         uvSrc + static_cast<size_t>(row) * mapped.RowPitch, source.width);
 
-        context->Unmap(staging.Get(), 0);
+        context->Unmap(readbackStaging.Get(), 0);
         readbacks.fetch_add(1, std::memory_order_relaxed);
         return S_OK;
     }
@@ -1261,7 +1512,7 @@ namespace
         ctx.outputWidth = outW;
         ctx.outputHeight = outH;
 
-        const bool bt709 = desc.Height >= 720;
+        const bool bt709 = outH >= 720;
         const int64_t convertStart = Qpc100Ns();
         VideoFrame frame;
         frame.pts100ns = convertStart;
@@ -1817,7 +2068,7 @@ namespace
     }
 
     HRESULT WriteMp4(const std::wstring &path,
-                     const std::vector<VideoFrame> &video,
+                     const FrameBatch &batch,
                      const std::vector<AudioBlock> &audio,
                      int fps,
                      int bitrateKbps,
@@ -1866,8 +2117,9 @@ namespace
 
         int baseW = 2;
         int baseH = 2;
-        for (const auto &frame : video)
+        for (size_t i = 0; i < batch.Count(); ++i)
         {
+            const VideoFrame &frame = batch.Meta(i);
             baseW = std::max(baseW, frame.width);
             baseH = std::max(baseH, frame.height);
         }
@@ -1875,6 +2127,9 @@ namespace
         baseH &= ~1;
         const UINT32 frameRate = static_cast<UINT32>(std::max(1, fps));
         const int64_t videoDuration = 10000000ll / frameRate;
+        const uint32_t yuvMatrix = baseH >= 720
+                                       ? static_cast<uint32_t>(MFVideoTransferMatrix_BT709)
+                                       : static_cast<uint32_t>(MFVideoTransferMatrix_BT601);
 
         ComPtr<IMFMediaType> inputVideo;
         MFCreateMediaType(inputVideo.GetAddressOf());
@@ -1885,8 +2140,10 @@ namespace
         MFSetAttributeSize(inputVideo.Get(), MF_MT_FRAME_SIZE, baseW, baseH);
         MFSetAttributeRatio(inputVideo.Get(), MF_MT_FRAME_RATE, frameRate, 1);
         MFSetAttributeRatio(inputVideo.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        SetAttribute(inputVideo.Get(), MF_MT_YUV_MATRIX, static_cast<uint32_t>(baseH >= 720 ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601));
+        SetAttribute(inputVideo.Get(), MF_MT_YUV_MATRIX, yuvMatrix);
         SetAttribute(inputVideo.Get(), MF_MT_VIDEO_NOMINAL_RANGE, static_cast<uint32_t>(MFNominalRange_16_235));
+        SetAttribute(inputVideo.Get(), MF_MT_VIDEO_PRIMARIES, static_cast<uint32_t>(MFVideoPrimaries_BT709));
+        SetAttribute(inputVideo.Get(), MF_MT_TRANSFER_FUNCTION, static_cast<uint32_t>(MFVideoTransFunc_709));
 
         ComPtr<IMFMediaType> outputVideo;
         MFCreateMediaType(outputVideo.GetAddressOf());
@@ -1897,6 +2154,10 @@ namespace
         MFSetAttributeSize(outputVideo.Get(), MF_MT_FRAME_SIZE, baseW, baseH);
         MFSetAttributeRatio(outputVideo.Get(), MF_MT_FRAME_RATE, frameRate, 1);
         MFSetAttributeRatio(outputVideo.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        SetAttribute(outputVideo.Get(), MF_MT_YUV_MATRIX, yuvMatrix);
+        SetAttribute(outputVideo.Get(), MF_MT_VIDEO_NOMINAL_RANGE, static_cast<uint32_t>(MFNominalRange_16_235));
+        SetAttribute(outputVideo.Get(), MF_MT_VIDEO_PRIMARIES, static_cast<uint32_t>(MFVideoPrimaries_BT709));
+        SetAttribute(outputVideo.Get(), MF_MT_TRANSFER_FUNCTION, static_cast<uint32_t>(MFVideoTransFunc_709));
 
         DWORD videoStream = 0;
         hr = writer->AddStream(outputVideo.Get(), &videoStream);
@@ -1958,7 +2219,7 @@ namespace
         }
         progress.store(20, std::memory_order_relaxed);
 
-        const int64_t base = video.front().pts100ns;
+        const int64_t base = batch.Meta(0).pts100ns;
         std::vector<uint8_t> canvas;
 
         // MF SinkWriter expects samples from all streams in timestamp order.
@@ -1972,7 +2233,8 @@ namespace
             while (audioIndex < audio.size() && audio[audioIndex].pts100ns <= pts)
             {
                 const AudioBlock &block = audio[audioIndex++];
-                const int64_t duration = static_cast<int64_t>(block.pcm.size() / 2) * 10000000ll / 48000ll;
+                // pcm is interleaved stereo int16: two samples per audio frame.
+                const int64_t duration = static_cast<int64_t>(block.pcm.size() / 4) * 10000000ll / 48000ll;
                 auto sample = MakeSample(block.pcm.data(), block.pcm.size() * sizeof(int16_t),
                                          std::max<int64_t>(0, block.pts100ns - base), duration);
                 if (!sample)
@@ -1987,13 +2249,14 @@ namespace
             return S_OK;
         };
 
-        for (size_t i = 0; i < video.size(); ++i)
+        for (size_t i = 0; i < batch.Count(); ++i)
         {
-            const VideoFrame &frame = video[i];
-            const int64_t time = std::max<int64_t>(0, frame.pts100ns - base);
+            const VideoFrame &meta = batch.Meta(i);
+            const int64_t time = std::max<int64_t>(0, meta.pts100ns - base);
+            VideoFrame frame = useGpuSurfaces ? meta : batch.Load(i);
             ComPtr<IMFSample> sample;
 
-            hr = writeAudioUpTo(frame.pts100ns);
+            hr = writeAudioUpTo(meta.pts100ns);
             if (FAILED(hr))
                 return hr;
 
@@ -2008,6 +2271,11 @@ namespace
             }
             else
             {
+                if (frame.nv12.empty())
+                {
+                    SetIrError("Replay frame %llu is unavailable", static_cast<unsigned long long>(i));
+                    return E_FAIL;
+                }
                 const uint8_t *pixels = frame.nv12.data();
                 size_t bytes = frame.nv12.size();
                 if (frame.width != baseW || frame.height != baseH)
@@ -2031,7 +2299,7 @@ namespace
                 return hr;
             }
             if ((i & 31) == 0)
-                progress.store(20 + static_cast<int>(60 * (i + 1) / video.size()), std::memory_order_relaxed);
+                progress.store(20 + static_cast<int>(60 * (i + 1) / batch.Count()), std::memory_order_relaxed);
         }
 
         hr = writeAudioUpTo(std::numeric_limits<int64_t>::max());
@@ -2049,12 +2317,13 @@ namespace
         return S_OK;
     }
 
-    bool EnsureCpuFrames(std::vector<VideoFrame> &video, GpuPipeline *gpu)
+    bool EnsureCpuFrames(FrameBatch &batch, GpuPipeline *gpu)
     {
         if (!gpu)
             return false;
-        for (auto &frame : video)
+        for (size_t i = 0; i < batch.Count(); ++i)
         {
+            VideoFrame &frame = batch.frames[i];
             if (!frame.IsGpu())
                 continue;
             const HRESULT hr = gpu->Readback(*frame.gpu, frame.nv12);
@@ -2070,7 +2339,7 @@ namespace
 
     void SaveWorker(std::shared_ptr<SaveJob> job,
                     std::wstring path,
-                    std::vector<VideoFrame> video,
+                    FrameBatch batch,
                     std::vector<AudioBlock> audio,
                     int fps,
                     int bitrate,
@@ -2080,11 +2349,12 @@ namespace
                     std::shared_ptr<CaptureContext> capture)
     {
         bool anyGpu = false;
-        bool allGpu = !video.empty();
+        bool allGpu = batch.Count() > 0;
         int baseW = 2;
         int baseH = 2;
-        for (const auto &frame : video)
+        for (size_t i = 0; i < batch.Count(); ++i)
         {
+            const VideoFrame &frame = batch.Meta(i);
             if (frame.IsGpu())
                 anyGpu = true;
             else
@@ -2093,8 +2363,9 @@ namespace
             baseH = std::max(baseH, frame.height);
         }
         bool needsLetterbox = false;
-        for (const auto &frame : video)
+        for (size_t i = 0; i < batch.Count(); ++i)
         {
+            const VideoFrame &frame = batch.Meta(i);
             if (frame.width != baseW || frame.height != baseH)
             {
                 needsLetterbox = true;
@@ -2102,15 +2373,20 @@ namespace
             }
         }
 
-        const bool useGpuSurfaces = allGpu && !needsLetterbox && gpu &&
-                                    gpu->available.load(std::memory_order_relaxed) &&
-                                    vendorIndex >= 0 && vendorIndex < 4;
+        const bool canUseGpu = allGpu && !needsLetterbox && gpu &&
+                               gpu->available.load(std::memory_order_relaxed) &&
+                               vendorIndex >= 0 && vendorIndex < 4;
+        // A spilled replay mixes live GPU textures with CPU frames. Hardware
+        // MFTs configured for DXVA surfaces reject CPU samples, so use the
+        // software encoder for the whole batch instead of failing mid-encode.
+        const int encodeVendor = canUseGpu ? vendorIndex : 4;
+        const bool useGpuSurfaces = canUseGpu;
         if (anyGpu && !useGpuSurfaces)
         {
             const bool wasPaused = capture ? capture->paused.load(std::memory_order_relaxed) : false;
             if (capture)
                 capture->paused.store(true, std::memory_order_relaxed);
-            const bool converted = EnsureCpuFrames(video, gpu.get());
+            const bool converted = EnsureCpuFrames(batch, gpu.get());
             if (capture)
                 capture->paused.store(wasPaused, std::memory_order_relaxed);
             if (!converted)
@@ -2120,22 +2396,22 @@ namespace
             }
         }
 
-        HRESULT hr = WriteMp4(path, video, audio, fps, bitrate, codec, vendorIndex,
+        HRESULT hr = WriteMp4(path, batch, audio, fps, bitrate, codec, encodeVendor,
                               useGpuSurfaces ? gpu.get() : nullptr, useGpuSurfaces, job->progress);
         if (FAILED(hr) && useGpuSurfaces)
         {
             ClearIrError();
-            if (!EnsureCpuFrames(video, gpu.get()))
+            if (!EnsureCpuFrames(batch, gpu.get()))
             {
                 job->result.store(IR_FAIL, std::memory_order_release);
                 return;
             }
-            hr = WriteMp4(path, video, audio, fps, bitrate, codec, 4, nullptr, false, job->progress);
+            hr = WriteMp4(path, batch, audio, fps, bitrate, codec, 4, nullptr, false, job->progress);
         }
         else if (FAILED(hr) && vendorIndex >= 0 && vendorIndex < 4)
         {
             ClearIrError();
-            hr = WriteMp4(path, video, audio, fps, bitrate, codec, 4, nullptr, false, job->progress);
+            hr = WriteMp4(path, batch, audio, fps, bitrate, codec, 4, nullptr, false, job->progress);
         }
         job->result.store(SUCCEEDED(hr) ? IR_OK : IR_FAIL, std::memory_order_release);
         g_saveProgress.store(job->progress.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -2356,6 +2632,11 @@ IR_API void IR_Destroy(void *handle)
         if (!job->joined.exchange(true, std::memory_order_acq_rel) && job->worker.joinable())
             job->worker.join();
     }
+    {
+        std::lock_guard<std::mutex> lock(engine->ringMutex);
+        engine->ring.clear();
+        CloseRingFile(engine);
+    }
     engine->magic = 0;
     delete engine;
 }
@@ -2416,6 +2697,7 @@ IR_API int IR_Start(void *handle,
             std::lock_guard<std::mutex> ringLock(engine->ringMutex);
             engine->ring.clear();
             engine->ringBytes = 0;
+            engine->ringByteBudget = kRingByteBudget;
         }
         {
             std::lock_guard<std::mutex> audioLock(engine->audioMutex);
@@ -2424,6 +2706,11 @@ IR_API int IR_Start(void *handle,
             engine->systemAudioBytes = 0;
             engine->micAudioBytes = 0;
         }
+
+        // Old frames are spilled here once the hot in-memory budget is used.
+        // If the temp file cannot be created, the engine still works with a
+        // shorter in-memory-only replay window.
+        EnsureRingFile(engine);
 
         const int64_t startQpc = Qpc100Ns();
         if (start_qpc_100ns)
@@ -2488,6 +2775,7 @@ IR_API void IR_Stop(void *handle)
         std::lock_guard<std::mutex> lock(engine->ringMutex);
         engine->ring.clear();
         engine->ringBytes = 0;
+        CloseRingFile(engine);
     }
     {
         std::lock_guard<std::mutex> lock(engine->audioMutex);
@@ -2636,7 +2924,7 @@ IR_API int IR_BeginSave(void *handle, const wchar_t *out_path, int seconds_back,
             capture = engine->capture;
         }
 
-        std::vector<VideoFrame> video;
+        FrameBatch batch;
         std::vector<AudioBlock> audio;
         const int64_t now = Qpc100Ns();
         const int64_t cutoff = now - static_cast<int64_t>(std::max(1, seconds_back)) * 10000000ll;
@@ -2645,13 +2933,28 @@ IR_API int IR_BeginSave(void *handle, const wchar_t *out_path, int seconds_back,
             for (const auto &frame : engine->ring)
             {
                 if (frame.pts100ns >= cutoff)
-                    video.push_back(frame);
+                    batch.frames.push_back(frame);
+            }
+            if (!batch.frames.empty() && engine->ringFile != INVALID_HANDLE_VALUE)
+            {
+                if (!DuplicateHandle(GetCurrentProcess(), engine->ringFile, GetCurrentProcess(),
+                                     &batch.diskFile, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                    batch.diskFile = INVALID_HANDLE_VALUE;
             }
         }
-        if (video.empty())
+        if (batch.Count() == 0)
             return IR_NOT_ENOUGH_DATA;
-        if (video.size() > kMaxSaveFrames)
-            video.erase(video.begin(), video.end() - kMaxSaveFrames);
+        for (const auto &frame : batch.frames)
+        {
+            if (frame.onDisk && batch.diskFile == INVALID_HANDLE_VALUE)
+            {
+                SetIrError("Replay frames are unavailable (disk snapshot failed)");
+                return IR_FAIL;
+            }
+        }
+        if (batch.Count() > kMaxSaveFrames)
+            batch.frames.erase(batch.frames.begin(),
+                               batch.frames.end() - static_cast<ptrdiff_t>(kMaxSaveFrames));
         {
             std::lock_guard<std::mutex> lock(engine->audioMutex);
             for (const auto &block : engine->systemAudio)
@@ -2670,7 +2973,7 @@ IR_API int IR_BeginSave(void *handle, const wchar_t *out_path, int seconds_back,
         *job_id = job->id;
         g_saveProgress.store(0, std::memory_order_relaxed);
         const std::wstring path(out_path);
-        job->worker = std::thread(SaveWorker, job, path, std::move(video), std::move(audio),
+        job->worker = std::thread(SaveWorker, job, path, std::move(batch), std::move(audio),
                                   fps, bitrate, codec, vendorIndex, std::move(gpu), std::move(capture));
         return IR_OK;
     }
