@@ -432,8 +432,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void ApplyFixedWindowSize()
     {
-        Width = 760;
-        Height = 480;
+        // Match the steady-state size so the window does not visibly grow a
+        // second or two after launch when FitWindowToPage runs.
+        Width = DefaultWindowWidthDips;
+        Height = DefaultWindowHeightDips;
     }
 
     private void DonateTitleButton_Click(object sender, RoutedEventArgs e)
@@ -1200,6 +1202,24 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         if (sender is FrameworkElement card && card.DataContext is ReplayItem item)
             _library.Queue(item, visible: true);
+    }
+
+    private void CardRoot_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left) return;
+        if (sender is not FrameworkElement card || card.DataContext is not ReplayItem item) return;
+
+        // The overlay buttons have their own click handlers.
+        DependencyObject? node = e.OriginalSource as DependencyObject;
+        while (node != null && !ReferenceEquals(node, card))
+        {
+            if (node is System.Windows.Controls.Primitives.ButtonBase) return;
+            node = VisualTreeHelper.GetParent(node);
+        }
+
+        e.Handled = true;
+        GalleryGrid.SelectedItem = null;
+        OpenReplayPlayer(item);
     }
 
     private ReplayItem? _cardMenuTarget;

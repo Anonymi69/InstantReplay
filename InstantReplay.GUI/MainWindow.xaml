@@ -6,8 +6,8 @@
         xmlns:tray="clr-namespace:Wpf.Ui.Tray.Controls;assembly=Wpf.Ui.Tray"
         x:Class="InstantReplay.GUI.MainWindow"
         Title="Instant Replay"
-        Width="760"
-        Height="480"
+        Width="1120"
+        Height="720"
         MinWidth="480"
         MinHeight="360"
         ResizeMode="CanMinimize"
@@ -688,7 +688,8 @@
                                                 BorderBrush="{DynamicResource SurfaceBorderBrush}"
                                                 BorderThickness="1"
                                                 RenderTransformOrigin="0.5,0.5"
-                                                Loaded="CardRoot_Loaded">
+                                                Loaded="CardRoot_Loaded"
+                                                MouseLeftButtonDown="CardRoot_MouseLeftButtonDown">
                                             <Border.RenderTransform>
                                                 <ScaleTransform x:Name="CardScale"/>
                                             </Border.RenderTransform>

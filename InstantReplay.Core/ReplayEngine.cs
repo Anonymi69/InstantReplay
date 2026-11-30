@@ -34,6 +34,8 @@ public sealed class ReplayEngine : IDisposable
     private StartConfig? _config;
     private readonly Dictionary<ulong, SaveJob> _saveJobs = new();
     private readonly List<FragmentedMp4ReplayStream> _retiredStreams = new();
+    private FragmentedMp4ReplayStream? _fallbackRing;
+    private long _fallbackRetiredUtcTicks;
     private ulong _nextJobId;
 
     private volatile bool _hasError;
@@ -121,7 +123,7 @@ public sealed class ReplayEngine : IDisposable
         lock (_startLock)
         {
             if ((config.Preference & PreferenceHardware) != 0 &&
-                Volatile.Read(ref _hardwareFailureCount) >= 2)
+                Volatile.Read(ref _hardwareFailureCount) >= 1)
             {
                 config = config with
                 {
@@ -241,6 +243,7 @@ public sealed class ReplayEngine : IDisposable
 
     private static RecorderOptions BuildOptions(StartConfig config, List<RecordingSourceBase> sources)
     {
+        bool cursor = (config.CaptureOptions & CaptureCursor) != 0;
         var defaults = RecorderOptions.Default;
         var options = new RecorderOptions
         {
@@ -260,7 +263,10 @@ public sealed class ReplayEngine : IDisposable
             OverlayOptions = new OverLayOptions(),
             MouseOptions = new MouseOptions
             {
-                IsMousePointerEnabled = false,
+                // ScreenRecorderLib draws the cursor through MouseOptions; the
+                // per-source IsCursorCaptureEnabled flag alone is not enough for
+                // DXGI display capture.
+                IsMousePointerEnabled = cursor,
                 IsMouseClicksDetected = false,
                 MouseClickDetectionMode = MouseDetectionMode.Polling,
             },
@@ -491,8 +497,8 @@ public sealed class ReplayEngine : IDisposable
             if (_hardwareEncoderActive && IsHardwareEncoderFailure(LastStartError))
             {
                 int failures = Interlocked.Increment(ref _hardwareFailureCount);
-                if (failures == 2)
-                    Logger.Warn("[Encoder] Hardware encoder is unstable; the next restart will use software H.264.");
+                if (failures == 1)
+                    Logger.Warn("[Encoder] Hardware encoder failed; the next restart will use software H.264.");
             }
         };
         recorder.OnRecordingComplete += (_, _) =>
@@ -613,9 +619,26 @@ public sealed class ReplayEngine : IDisposable
         lock (_opLock)
         {
             var stream = _ring;
-            if (stream == null || !_isBuffering || stream.FragmentCount == 0 || stream.DurationSeconds < 0.4)
-                return SaveNotEnoughData;
+            if (stream == null || !_isBuffering) return SaveNotEnoughData;
             if (string.IsNullOrWhiteSpace(outPath)) return SaveFailed;
+
+            int seconds = Math.Max(1, secondsBack);
+            int configuredRing = _config?.RingSeconds ?? 60;
+            bool liveReady = stream.FragmentCount > 0 &&
+                             stream.DurationSeconds >= Math.Min(seconds, configuredRing) - 0.25;
+
+            // A silent recovery starts a fresh ring. Until it fills up, fall back to
+            // the ring that was live before the restart so a save still contains the
+            // requested history instead of only the few seconds captured since then.
+            if (!liveReady && _fallbackRing != null &&
+                _fallbackRing.FragmentCount > 0 && _fallbackRing.DurationSeconds >= 0.4)
+            {
+                Logger.Debug($"[Engine] Live ring has {stream.DurationSeconds:F1}s; using pre-restart ring ({_fallbackRing.DurationSeconds:F1}s).");
+                stream = _fallbackRing;
+            }
+
+            if (stream.FragmentCount == 0 || stream.DurationSeconds < 0.4)
+                return SaveNotEnoughData;
 
             ulong id = ++_nextJobId;
             var job = new SaveJob { Id = id, Stream = stream };
@@ -623,7 +646,6 @@ public sealed class ReplayEngine : IDisposable
             jobId = id;
 
             string path = outPath;
-            int seconds = Math.Max(1, secondsBack);
             job.Task = Task.Run(() =>
             {
                 try
@@ -848,6 +870,7 @@ public sealed class ReplayEngine : IDisposable
             lock (_opLock)
             {
                 _saveJobs.Clear();
+                _fallbackRing = null;
                 foreach (var stream in _retiredStreams) TryDeleteStream(stream);
                 _retiredStreams.Clear();
             }
@@ -861,7 +884,22 @@ public sealed class ReplayEngine : IDisposable
         lock (_opLock)
         {
             if (!_retiredStreams.Contains(stream)) _retiredStreams.Add(stream);
+            _fallbackRing = stream;
+            _fallbackRetiredUtcTicks = DateTime.UtcNow.Ticks;
         }
+    }
+
+    private bool FallbackStillNeeded(FragmentedMp4ReplayStream fallback)
+    {
+        int ringSeconds = _config?.RingSeconds ?? 60;
+        long age = DateTime.UtcNow.Ticks - _fallbackRetiredUtcTicks;
+        if (age >= TimeSpan.FromSeconds(ringSeconds * 2).Ticks) return false;
+        if (fallback.DurationSeconds <= 0.4) return false;
+
+        // During a stop/restart gap there is no live ring yet; keep the old one
+        // until the replacement has filled or shutdown releases it explicitly.
+        var live = _ring;
+        return live == null || live.DurationSeconds < ringSeconds;
     }
 
     private void DisposeRetiredStreamsIfIdle()
@@ -873,9 +911,13 @@ public sealed class ReplayEngine : IDisposable
             {
                 bool inUse = _saveJobs.Values.Any(j => j.Result == SavePending && ReferenceEquals(j.Stream, stream));
                 if (inUse) continue;
+                if (ReferenceEquals(stream, _fallbackRing) && FallbackStillNeeded(stream)) continue;
                 _retiredStreams.Remove(stream);
                 (dispose ??= new List<FragmentedMp4ReplayStream>()).Add(stream);
             }
+
+            if (_fallbackRing != null && !_retiredStreams.Contains(_fallbackRing))
+                _fallbackRing = null;
         }
         if (dispose == null) return;
         foreach (var stream in dispose) TryDeleteStream(stream);
