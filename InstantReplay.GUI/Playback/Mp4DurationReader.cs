@@ -20,22 +20,23 @@ internal static class Mp4DurationReader
                 FileShare.ReadWrite | FileShare.Delete);
 
             long length = stream.Length;
-            uint timescale = 0;
+            uint movieTimescale = 0;
             long headerTicks = 0;
+            var trackTimescales = new Dictionary<uint, uint>();
             var trackTicks = new Dictionary<uint, long>();
 
             foreach (var box in EnumerateBoxes(stream, 0, length))
             {
                 if (box.Type == "moov")
-                    ReadMovieBox(stream, box, ref timescale, ref headerTicks);
+                    ReadMovieBox(stream, box, ref movieTimescale, ref headerTicks, trackTimescales);
                 else if (box.Type == "moof")
                     ReadFragmentBox(stream, box, trackTicks);
             }
 
-            if (timescale == 0) return 0;
+            if (headerTicks > 0 && movieTimescale > 0)
+                return headerTicks / (double)movieTimescale;
 
-            long ticks = headerTicks > 0 ? headerTicks : MaxTrackTicks(trackTicks);
-            return ticks > 0 ? ticks / (double)timescale : 0;
+            return MaxTrackSeconds(trackTicks, trackTimescales, movieTimescale);
         }
         catch
         {
@@ -43,15 +44,25 @@ internal static class Mp4DurationReader
         }
     }
 
-    private static long MaxTrackTicks(Dictionary<uint, long> trackTicks)
+    private static double MaxTrackSeconds(Dictionary<uint, long> trackTicks,
+        Dictionary<uint, uint> trackTimescales, uint movieTimescale)
     {
-        long max = 0;
-        foreach (long ticks in trackTicks.Values)
-            if (ticks > max) max = ticks;
+        double max = 0;
+        foreach (var entry in trackTicks)
+        {
+            uint timescale = trackTimescales.TryGetValue(entry.Key, out uint trackScale) && trackScale > 0
+                ? trackScale
+                : movieTimescale;
+            if (timescale == 0 || entry.Value <= 0) continue;
+
+            double seconds = entry.Value / (double)timescale;
+            if (seconds > max) max = seconds;
+        }
         return max;
     }
 
-    private static void ReadMovieBox(FileStream stream, Box box, ref uint timescale, ref long headerTicks)
+    private static void ReadMovieBox(FileStream stream, Box box, ref uint movieTimescale, ref long headerTicks,
+        Dictionary<uint, uint> trackTimescales)
     {
         foreach (var child in EnumerateBoxes(stream, box.PayloadStart, box.PayloadEnd))
         {
@@ -60,30 +71,47 @@ internal static class Mp4DurationReader
                 byte[] data = ReadPayload(stream, child);
                 if (data.Length >= 32 && data[0] == 0)
                 {
-                    if (timescale == 0) timescale = ReadUInt32(data, 12);
+                    if (movieTimescale == 0) movieTimescale = ReadUInt32(data, 12);
                     if (headerTicks == 0) headerTicks = ReadUInt32(data, 16);
                 }
                 else if (data.Length >= 36 && data[0] == 1)
                 {
-                    if (timescale == 0) timescale = ReadUInt32(data, 20);
+                    if (movieTimescale == 0) movieTimescale = ReadUInt32(data, 20);
                     if (headerTicks == 0) headerTicks = (long)ReadUInt64(data, 24);
                 }
             }
             else if (child.Type == "trak")
             {
+                uint trackId = 0;
+                uint mediaTimescale = 0;
                 foreach (var trackChild in EnumerateBoxes(stream, child.PayloadStart, child.PayloadEnd))
                 {
-                    if (trackChild.Type != "mdia") continue;
-                    foreach (var mediaChild in EnumerateBoxes(stream, trackChild.PayloadStart, trackChild.PayloadEnd))
+                    if (trackChild.Type == "tkhd")
                     {
-                        if (mediaChild.Type != "mdhd") continue;
-                        byte[] data = ReadPayload(stream, mediaChild);
-                        if (timescale == 0 && data.Length >= 20 && data[0] == 0)
-                            timescale = ReadUInt32(data, 12);
-                        else if (timescale == 0 && data.Length >= 32 && data[0] == 1)
-                            timescale = ReadUInt32(data, 20);
+                        byte[] data = ReadPayload(stream, trackChild);
+                        if (data.Length >= 16 && data[0] == 0)
+                            trackId = ReadUInt32(data, 12);
+                        else if (data.Length >= 24 && data[0] == 1)
+                            trackId = ReadUInt32(data, 20);
+                    }
+                    else if (trackChild.Type == "mdia")
+                    {
+                        foreach (var mediaChild in EnumerateBoxes(stream, trackChild.PayloadStart, trackChild.PayloadEnd))
+                        {
+                            if (mediaChild.Type != "mdhd") continue;
+                            byte[] data = ReadPayload(stream, mediaChild);
+                            if (data.Length >= 16 && data[0] == 0)
+                                mediaTimescale = ReadUInt32(data, 12);
+                            else if (data.Length >= 24 && data[0] == 1)
+                                mediaTimescale = ReadUInt32(data, 20);
+                        }
                     }
                 }
+
+                if (trackId != 0 && mediaTimescale != 0)
+                    trackTimescales[trackId] = mediaTimescale;
+                if (movieTimescale == 0 && mediaTimescale != 0)
+                    movieTimescale = mediaTimescale;
             }
         }
     }
@@ -100,7 +128,8 @@ internal static class Mp4DurationReader
                 if (trackChild.Type == "tfhd")
                 {
                     byte[] data = ReadPayload(stream, trackChild);
-                    if (data.Length >= 4) trackId = ReadUInt32(data, 0);
+                    // tfhd payload starts with version + flags; track_ID follows it.
+                    if (data.Length >= 8) trackId = ReadUInt32(data, 4);
                 }
                 else if (trackChild.Type == "trun")
                 {

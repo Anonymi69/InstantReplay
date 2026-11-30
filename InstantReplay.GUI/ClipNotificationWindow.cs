@@ -503,7 +503,12 @@ public sealed class ClipNotificationWindow : Window
             // real length lives in trun sample durations. The shared reader handles both.
             double seconds = Mp4DurationReader.TryReadSeconds(candidate);
             if (seconds > 0)
-                return (int)Math.Max(1, Math.Min(int.MaxValue, Math.Round(seconds)));
+            {
+                // The notification must never claim more than the configured ring,
+                // even if a container reports stale or aggregated timestamps.
+                int cap = Math.Max(1, fallback);
+                return (int)Math.Max(1, Math.Min(cap, Math.Round(seconds)));
+            }
         }
         return Math.Max(1, fallback);
     }

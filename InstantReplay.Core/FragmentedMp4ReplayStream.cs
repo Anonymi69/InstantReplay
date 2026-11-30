@@ -766,8 +766,11 @@ namespace InstantReplay.Core
 
         private void CompactIfNeeded()
         {
-            if (_fragments.Count < 2 || _compacting || _saving || _disposed) return;
+            if (_fragments.Count < 2 || _disposed) return;
 
+            // Keep the logical ring within its configured duration even while a file
+            // compaction or save is running. A stuck background pass must not let the
+            // replay window grow past the cap.
             double keepSeconds = _ringSeconds + 2.0;
             while (_fragments.Count > 1 && _duration - _fragments[0].StartTime > keepSeconds)
             {
@@ -781,6 +784,8 @@ namespace InstantReplay.Core
                 }
             }
 
+            if (_compacting || _saving) return;
+
             _file.Flush();
             long snapshotLength = _file.Length;
             if (snapshotLength <= 0 || snapshotLength <= _byteBudget) return;
@@ -790,7 +795,9 @@ namespace InstantReplay.Core
             var snapshot = _fragments.ToList();
             var init = _initSegment.ToArray();
             string oldFilePath = _filePath;
-            string compactPath = oldFilePath + ".compact-" + Guid.NewGuid().ToString("N");
+            // Reuse a stable base name; appending to the previous compact path
+            // once per pass eventually exceeds MAX_PATH and stops compaction.
+            string compactPath = StripCompactionSuffix(oldFilePath) + ".compact-" + Guid.NewGuid().ToString("N");
             _compacting = true;
             _compactionTask = Task.Run(() =>
                 CompactInBackground(compactPath, oldFilePath, snapshotLength, snapshot, init, _generation));
@@ -1055,8 +1062,9 @@ namespace InstantReplay.Core
             TryDeleteFile(_filePath);
             try
             {
-                string directory = Path.GetDirectoryName(_filePath) ?? Path.GetTempPath();
-                string pattern = Path.GetFileName(_filePath) + ".compact-*";
+                string basePath = StripCompactionSuffix(_filePath);
+                string directory = Path.GetDirectoryName(basePath) ?? Path.GetTempPath();
+                string pattern = Path.GetFileName(basePath) + ".compact-*";
                 foreach (string path in Directory.GetFiles(directory, pattern))
                     TryDeleteFile(path);
             }
@@ -1064,6 +1072,12 @@ namespace InstantReplay.Core
             {
                 // Temporary files are best-effort cleanup.
             }
+        }
+
+        private static string StripCompactionSuffix(string path)
+        {
+            int index = path.LastIndexOf(".compact-", StringComparison.Ordinal);
+            return index >= 0 ? path.Substring(0, index) : path;
         }
 
         private static void TryDeleteFile(string path)
