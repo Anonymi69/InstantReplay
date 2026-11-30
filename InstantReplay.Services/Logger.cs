@@ -69,7 +69,6 @@ public static class Logger
     public static void SetDebugMode(bool enabled)
     {
         s_debugMode = enabled;
-        OverlayBridge.Refresh();
     }
 
     public static void Info(string message) => Write("INFO", message);

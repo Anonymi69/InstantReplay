@@ -5,7 +5,6 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
-using InstantReplay.Native;
 
 namespace InstantReplay.Services;
 

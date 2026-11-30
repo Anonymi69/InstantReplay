@@ -4,21 +4,6 @@ obj/
 publish/
 tests/
 
-# ---- Rust build output ----
-# Unanchored so it also matches engine/core/target (a root-only `target/*` does not).
-target/
-target/*
-*.rlib
-*.rmeta
-
-# C++ engine DLL built by engine/engine_core/build.bat (README "Build").
-engine/bin/engine.dll
-engine/hooks/bin
-engine/hooks/obj
-
-# Native build intermediates (engine.dll and hook DLLs are rebuilt on every build).
-engine/engine_core/build/
-
 # ---- Installer output ----
 installer/*.exe
 

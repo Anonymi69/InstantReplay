@@ -35,22 +35,13 @@ public sealed class RecorderEngine : IDisposable
 
     private long _lastHealthTicks = -1;
     private int _noProgressPolls;
-    private uint _hookedPid;
-    private bool _overlayReady;
-    private DateTime _hookRetryAt;
-    private uint _policyPid;
     private string _activeKey = "";
     private string? _pendingKey;
     private DateTime _pendingKeySince;
     private DateTime _switchRetryAt;
     private DateTime _targetLostSince;
-    private DateTime _moduleCheckAt;
     private DateTime _analysisMissSince;
 
-    private uint _antiCheatPid;
-    private string _antiCheatModule = "";
-    private int _antiCheatChecks;
-    private DateTime _antiCheatNextCheck;
     private int _pollMs = 200;
     private WindowMode? _lastMode;
     private int _lastMonitor = -1;
@@ -324,22 +315,10 @@ public sealed class RecorderEngine : IDisposable
         _lastMode = null;
         _targetLostSince = default;
         _analysisMissSince = default;
-        _moduleCheckAt = default;
         _paused = true;
         _retryAt = default;
         _targetState = "WAITING FOR A GAME";
         Logger.Info(reason);
-    }
-
-    private void UnloadHooks(string why)
-    {
-        if (_hookedPid == 0) return;
-        uint previousPid = _hookedPid;
-        if (!HookInjector.RequestShutdown(previousPid, out string shutdownError))
-            Logger.Warn($"Could not gracefully unload hooks from pid {previousPid} ({why}): {shutdownError}");
-        _hookedPid = 0;
-        _overlayReady = false;
-        _moduleCheckAt = default;
     }
 
     private void FollowWindowMode(WindowSnapshot snap)
@@ -382,57 +361,6 @@ public sealed class RecorderEngine : IDisposable
         _switchRetryAt = now.AddSeconds(2);
     }
 
-    private void UpdateOverlay(CaptureWindow game, WindowSnapshot snap, bool protectedGame, string protectedName)
-    {
-        bool exclusive = snap.Mode == WindowMode.ExclusiveFullscreen;
-        if (exclusive && protectedGame && _policyPid != game.ProcessId)
-        {
-            _policyPid = game.ProcessId;
-            Logger.Info($"Exclusive fullscreen in {game.Executable}: {protectedName} protects against injection. " +
-                        "No in-game overlay; the clip notification uses the normal popup.");
-        }
-
-        bool wantOverlay = exclusive && !protectedGame;
-        if (_hookedPid == game.ProcessId && DateTime.UtcNow >= _moduleCheckAt)
-        {
-            _moduleCheckAt = DateTime.UtcNow.AddSeconds(8);
-            if (!HookInjector.HasModule(game.ProcessId, HookInjector.OverlayDll))
-            {
-                _hookedPid = 0;
-                _overlayReady = false;
-            }
-        }
-
-        if (wantOverlay && _hookedPid != game.ProcessId && DateTime.UtcNow >= _hookRetryAt)
-        {
-            UnloadHooks("target changed");
-            if (!HookInjector.UsesSupportedGraphicsApi(game.ProcessId, out string graphicsApi))
-            {
-                Logger.Info($"{game.Executable} has no hookable graphics API ({graphicsApi}); using the normal popup notification.");
-                _hookRetryAt = DateTime.UtcNow.AddSeconds(15);
-            }
-            else
-            {
-                OverlayBridge.Prepare();
-                if (HookInjector.EnsureInjected(game.ProcessId, snap.ThreadId, out bool overlayReady, out string hookError))
-                {
-                    _hookedPid = game.ProcessId;
-                    _overlayReady = overlayReady;
-                    _moduleCheckAt = DateTime.UtcNow.AddSeconds(8);
-                    Logger.Info($"In-game {graphicsApi} overlay injected into {game.Executable} (pid {game.ProcessId}, overlay={(overlayReady ? "on" : "off")}).");
-                }
-                else
-                {
-                    _hookRetryAt = DateTime.UtcNow.AddSeconds(10);
-                    Logger.Warn($"In-game overlay unavailable for {game.Executable}: {hookError}. Using the normal popup notification.");
-                }
-            }
-        }
-
-        OverlayBridge.SetOverlayOnly(wantOverlay && _hookedPid == game.ProcessId && _overlayReady,
-            _captureSettings.FrameRate);
-    }
-
     private void PollTarget()
     {
         if (!Monitor.TryEnter(_opLock)) return;
@@ -470,13 +398,6 @@ public sealed class RecorderEngine : IDisposable
                 return;
             }
 
-            bool protectedGame = AntiCheatGames.IsProtected(foreground.Executable, out string antiCheatName);
-            if (!protectedGame && ProbeAntiCheatModule(foreground.ProcessId, out string antiCheatModule))
-            {
-                protectedGame = true;
-                antiCheatName = $"loaded anti-cheat module {antiCheatModule}";
-            }
-
             WindowSnapshot? snap = WindowDetectionService.Analyze(foreground.Handle);
             if (snap == null)
             {
@@ -512,7 +433,6 @@ public sealed class RecorderEngine : IDisposable
                 if (verified?.Handle != foreground.Handle || verified.ProcessId != foreground.ProcessId) return;
 
                 _engine.StopBuffering();
-                UnloadHooks("new game");
                 Logger.Info($"Capture restart committed: new game {foreground.Game} ({foreground.Executable}); previous buffer discarded.");
                 _target = foreground;
                 if (!StartNative(foreground.Handle, snap))
@@ -531,14 +451,11 @@ public sealed class RecorderEngine : IDisposable
                 FollowWindowMode(snap);
             }
 
-            UpdateOverlay(foreground, snap, protectedGame, antiCheatName);
-
             _engine.GetStatus(out bool running, out _, out _, out long frames, out _, out bool error, out _, out _, out _, out _);
             if (!running || error || (frames == 0 && DateTime.UtcNow - _startedAt > TimeSpan.FromSeconds(8)))
             {
                 string diag = _engine.DescribeFailure();
                 _engine.StopBuffering();
-                UnloadHooks("capture stopped");
                 _target = null;
                 _activeKey = "";
                 _paused = true;
@@ -567,28 +484,6 @@ public sealed class RecorderEngine : IDisposable
         _targetTimer?.Change(desired, desired);
     }
 
-    private bool ProbeAntiCheatModule(uint processId, out string module)
-    {
-        DateTime now = DateTime.UtcNow;
-        if (processId != _antiCheatPid)
-        {
-            _antiCheatPid = processId;
-            _antiCheatModule = "";
-            _antiCheatChecks = 0;
-            _antiCheatNextCheck = default;
-        }
-
-        if (_antiCheatModule.Length == 0 && now >= _antiCheatNextCheck)
-        {
-            if (HookInjector.HasAntiCheatModule(processId, out string found)) _antiCheatModule = found;
-            _antiCheatChecks++;
-            _antiCheatNextCheck = now.AddSeconds(_antiCheatChecks switch { 1 => 5, 2 => 10, _ => 60 });
-        }
-
-        module = _antiCheatModule;
-        return module.Length > 0;
-    }
-
     public void Stop()
     {
         lock (_opLock)
@@ -601,7 +496,6 @@ public sealed class RecorderEngine : IDisposable
             _paused = false;
             _retryAt = default;
             _analysisMissSince = default;
-            _moduleCheckAt = default;
             _targetState = "STOPPED";
             _engine.StopBuffering();
             lock (_lock)
@@ -801,14 +695,6 @@ public sealed class RecorderEngine : IDisposable
     public void Dispose()
     {
         Stop();
-        if (_hookedPid != 0)
-        {
-            uint pid = _hookedPid;
-            if (!HookInjector.RequestShutdown(pid, out string error))
-                Logger.Warn($"Could not gracefully unload hooks from pid {pid} during app shutdown: {error}");
-            _hookedPid = 0;
-            _overlayReady = false;
-        }
         try { _engine.Shutdown(); }
         catch (Exception ex) { Logger.Warn($"Engine shutdown failed: {ex.Message}"); }
     }

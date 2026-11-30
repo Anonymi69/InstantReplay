@@ -155,7 +155,6 @@ Section "Instant Replay (Required)" SecMain
         Delete "$INSTDIR\*.pri"
         Delete "$INSTDIR\*.xbf"
         Delete "$INSTDIR\*.mui"
-        RMDir /r "$INSTDIR\engine"
         RMDir /r "$INSTDIR\assets"
         RMDir /r "$INSTDIR\mediaplayer"
         RMDir /r "$INSTDIR\meta"

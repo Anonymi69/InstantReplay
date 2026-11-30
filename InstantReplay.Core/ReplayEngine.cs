@@ -2,73 +2,68 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Text;
+using ScreenRecorderLib;
 using InstantReplay.Models;
-using InstantReplay.Native;
 using InstantReplay.Services;
 
 namespace InstantReplay.Core;
 
 public sealed class ReplayEngine : IDisposable
 {
-    public static bool DxgiDuplicationSupported()
-    {
-        try { return IrNative.IR_DxgiDuplicationSupported() == 1; }
-        catch { return false; }
-    }
-    public const int SaveOk = IrNative.OK;
-    public const int SaveFailed = IrNative.Fail;
-    public const int SaveNotEnoughData = IrNative.NotEnoughData;
-    public const int SaveLowMemory = IrNative.LowMemory;
-    public const int SavePending = IrNative.SavePending;
+    public const int SaveOk = 0;
+    public const int SaveFailed = -1;
+    public const int SaveNotEnoughData = -30;
+    public const int SaveLowMemory = -31;
+    public const int SavePending = -999;
+
+    private const int CaptureClientArea = 1 << 0;
+    private const int CaptureCursor = 1 << 1;
+    private const int CaptureBorder = 1 << 2;
+    private const int ApplicationLocalAudio = 1 << 6;
+    private const int SpecificWindow = 1 << 7;
+    private const int PreferenceHardware = 1 << 10;
+    private const int PreferencePreferIGpu = 1 << 11;
 
     private readonly object _opLock = new();
-    private IntPtr _engine;
+    private Recorder? _recorder;
+    private FragmentedMp4ReplayStream? _ring;
+    private StartConfig? _config;
+    private readonly Dictionary<ulong, SaveJob> _saveJobs = new();
+    private readonly List<FragmentedMp4ReplayStream> _retiredStreams = new();
+    private ulong _nextJobId;
 
     private volatile bool _hasError;
-    private string _lastVersion = "";
+    private volatile bool _isBuffering;
+    private volatile bool _paused;
+    private volatile bool _stopping;
+    private long _framesEncoded;
+    private long _framesDropped;
+    private long _audioFrames;
+    private long _audioEvents;
+    private long _audioGotFrames;
+    private long _lastFrameTimestamp;
+    private long _healthHeartbeat;
 
     public ReplayEngine()
     {
-        try { _lastVersion = IrNative.Version(); }
-        catch (Exception ex)
-        {
-            Logger.Warn($"[Engine] Could not load engine.dll: {ex.Message}");
-            _lastVersion = "";
-        }
     }
 
-    public bool Initialize()
+    public static bool DxgiDuplicationSupported()
     {
-        lock (_opLock)
-        {
-            if (_engine != IntPtr.Zero) return true;
-            int rc = IrNative.IR_Create(out IntPtr handle);
-            if (rc != IrNative.OK || handle == IntPtr.Zero)
-            {
-                _hasError = true;
-                Logger.Error("[Engine] IR_Create failed; native engine not available.");
-                return false;
-            }
-            _engine = handle;
-            Logger.Info($"[Engine] Native engine created (version {_lastVersion}).");
-            return true;
-        }
+        try { return Recorder.GetDisplays().Count > 0 || System.Windows.Forms.Screen.AllScreens.Length > 0; }
+        catch { return false; }
     }
 
     public static string LastStartError { get; private set; } = "";
 
-    public static string GetLastErrorMessage()
+    public static string GetLastErrorMessage() => LastStartError;
+
+    public bool Initialize()
     {
-        try
-        {
-            var buffer = new byte[2048];
-            int n = IrNative.IR_LastErrorMessage(buffer, buffer.Length);
-            return n > 0 ? System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Min(n, buffer.Length - 1)) : "";
-        }
-        catch { return ""; }
+        lock (_opLock) { return true; }
     }
 
     public bool StartBuffering(int monitorIndex, int ringSeconds, int fps, int bitrateKbps,
@@ -79,104 +74,420 @@ public sealed class ReplayEngine : IDisposable
     {
         lock (_opLock)
         {
-            GetStatus(out bool buffering, out _, out _, out _, out _, out _, out _, out _, out _, out _);
-            if (buffering) return true;
-            if (!Initialize()) return false;
+            if (_recorder != null && _isBuffering && !_hasError) return true;
 
-            int mon = monitorIndex;
-            int secs = Math.Max(ringSeconds, 1);
-            int rate = Compat.Clamp(fps, 15, 240);
-            int bps = Math.Max(bitrateKbps, 1);
-            int capW = Math.Max(0, outputWidthCap), capH = Math.Max(0, outputHeightCap);
-
-            if (canvasWidth > 0 && canvasHeight > 0)
-                IrNative.IR_SetCanvasHint(_engine, canvasWidth, canvasHeight);
-            if (IrNative.IR_SetCaptureTarget(_engine, targetWindow, captureOptions) != IrNative.OK)
+            var config = new StartConfig
             {
-                _hasError = true;
-                Logger.Error("[Engine] Capture target is unavailable. Select an open, non-minimized window.");
-                return false;
-            }
-            if (method == CaptureMethod.Dxgi && IrNative.IR_DxgiDuplicationSupported() == 0)
-            {
-                _hasError = true;
-                Logger.Error("[Engine] DXGI capture requested, but no desktop duplication could be opened. " +
-                             "Another screen recorder or remote-desktop tool is probably already capturing this monitor.");
-                return false;
-            }
-
-            long origin;
-            string wantedMic = (micDevice ?? "").Trim();
-            int rc = IrNative.IR_Start(_engine, mon, secs, rate, bps, capW, capH,
-                captureAudio ? 1 : 0, captureMic ? 1 : 0,
-                captureMic ? wantedMic : string.Empty,
-                preference | encoderOptions, (int)method, out origin);
-            if (rc != IrNative.OK)
-            {
-                _hasError = true;
-                Logger.Error($"[Engine] IR_Start failed (rc={rc}). Capture could not start.");
-                LastStartError = GetLastErrorMessage();
-                if (LastStartError.Length > 0) Logger.Error($"[Engine] {LastStartError}");
-                return false;
-            }
-
-            if (captureMic) ReportMicStartup(wantedMic);
-
-            _hasError = false;
-            LastStartError = "";
-            int active = IrNative.IR_ActiveEncoder(_engine);
-            int hwHr = IrNative.IR_HwInitHr(_engine);
-            string encName = active switch
-            {
-                20 => "MF HEVC (Intel Quick Sync)",
-                21 => "MF HEVC (Intel Gen12 / Arc, VP12)",
-                22 => "MF HEVC (NVIDIA NVENC)",
-                23 => "MF HEVC (AMD AMF)",
-                24 => "MF HEVC (software)",
-                30 => "MF H.264 (Intel Quick Sync)",
-                31 => "MF H.264 (Intel Gen12 / Arc, VP12)",
-                32 => "MF H.264 (NVIDIA NVENC)",
-                33 => "MF H.264 (AMD AMF)",
-                34 => "MF H.264 (software)",
-                40 => "MF AV1 (Intel Quick Sync)",
-                41 => "MF AV1 (Intel Gen12 / Arc, VP12)",
-                42 => "MF AV1 (NVIDIA NVENC)",
-                43 => "MF AV1 (AMD AMF)",
-                44 => "MF AV1 (software)",
-                _ => "unknown",
+                MonitorIndex = monitorIndex,
+                RingSeconds = Math.Max(1, ringSeconds),
+                Fps = Compat.Clamp(fps, 15, 240),
+                BitrateKbps = Math.Max(1, bitrateKbps),
+                CaptureAudio = captureAudio,
+                Preference = preference | encoderOptions,
+                Method = method,
+                CaptureMic = captureMic,
+                MicDevice = (micDevice ?? "").Trim(),
+                TargetWindow = targetWindow,
+                CaptureOptions = captureOptions,
+                OutputWidthCap = Math.Max(0, outputWidthCap),
+                OutputHeightCap = Math.Max(0, outputHeightCap),
+                CanvasWidth = canvasWidth,
+                CanvasHeight = canvasHeight,
             };
-            Logger.Info($"[Engine] Encoder: {encName} (requested {preference}){(hwHr != 0 ? $", hardware path unavailable: code 0x{hwHr:X8}" : "")}");
 
-            int activeCap = IrNative.IR_ActiveCaptureMethod(_engine);
-            string capName = activeCap switch
+            return StartCore(config);
+        }
+    }
+
+    private bool StartCore(StartConfig config)
+    {
+        StopCore();
+
+        LastStartError = "";
+        _hasError = false;
+        _stopping = false;
+        _config = config;
+
+        try
+        {
+            var sources = BuildRecordingSources(config, out string? sourceError);
+            if (sources.Count == 0 || !string.IsNullOrEmpty(sourceError))
             {
-                0 => "WGC window capture",
-                1 => "DXGI duplication",
-                3 => "direct graphics hook",
-                _ => "DXGI duplication",
-            };
-            Logger.Info($"[Engine] Buffering started ({capName}): monitor {mon}, {rate} fps, {secs}s ring, bitrate {bps} kbps, cap {capW}x{capH}, audio={(captureAudio ? "on" : "off")}");
+                LastStartError = sourceError ?? "No capture source is available.";
+                _hasError = true;
+                Logger.Error($"[Engine] {LastStartError}");
+                return false;
+            }
+
+            var options = BuildOptions(config, sources);
+            long byteBudget = Math.Min(2L * 1024 * 1024 * 1024,
+                Math.Max(96L * 1024 * 1024, (long)config.BitrateKbps * 125 * config.RingSeconds * 2));
+            var ring = new FragmentedMp4ReplayStream(config.RingSeconds, byteBudget);
+            var recorder = Recorder.CreateRecorder(options);
+            if (recorder == null)
+            {
+                ring.Dispose();
+                LastStartError = "ScreenRecorderLib could not create a recorder.";
+                _hasError = true;
+                Logger.Error($"[Engine] {LastStartError}");
+                return false;
+            }
+
+            WireEvents(recorder);
+            recorder.Record(ring);
+
+            _recorder = recorder;
+            _ring = ring;
+            _isBuffering = true;
+            _paused = false;
+            Interlocked.Increment(ref _healthHeartbeat);
+
+            string codec = CodecName(config.Preference);
+            string sourceName = config.Method == CaptureMethod.Wgc && config.TargetWindow != IntPtr.Zero
+                ? "WGC window capture"
+                : config.Method == CaptureMethod.Dxgi ? "DXGI display capture" : "WGC display capture";
+            Logger.Info($"[Engine] Buffering started: {sourceName}, {codec}, {config.Fps} fps, " +
+                        $"{config.RingSeconds}s ring, bitrate {config.BitrateKbps} kbps, " +
+                        $"system audio={(config.CaptureAudio ? "on" : "off")}, " +
+                        $"mic={(config.CaptureMic ? (config.MicDevice.Length > 0 ? config.MicDevice : "default") : "off")}.");
             return true;
         }
+        catch (Exception ex)
+        {
+            LastStartError = ex.Message;
+            _hasError = true;
+            Logger.Error("[Engine] Buffering could not start", ex);
+            return false;
+        }
+    }
+
+    private static List<RecordingSourceBase> BuildRecordingSources(StartConfig config, out string? error)
+    {
+        error = null;
+        var sources = new List<RecordingSourceBase>();
+        bool cursor = (config.CaptureOptions & CaptureCursor) != 0;
+        bool border = (config.CaptureOptions & CaptureBorder) != 0;
+
+        if (config.Method == CaptureMethod.Wgc && config.TargetWindow != IntPtr.Zero)
+        {
+            var window = new WindowRecordingSource(config.TargetWindow)
+            {
+                IsCursorCaptureEnabled = cursor,
+                IsBorderRequired = border,
+            };
+            sources.Add(window);
+            return sources;
+        }
+
+        string? deviceName = DisplayDeviceName(config.MonitorIndex);
+        if (string.IsNullOrEmpty(deviceName))
+        {
+            error = $"Display {config.MonitorIndex + 1} is not available.";
+            return sources;
+        }
+
+        sources.Add(new DisplayRecordingSource(deviceName)
+        {
+            RecorderApi = config.Method == CaptureMethod.Dxgi
+                ? RecorderApi.DesktopDuplication
+                : RecorderApi.WindowsGraphicsCapture,
+            IsCursorCaptureEnabled = cursor,
+            IsBorderRequired = false,
+        });
+        return sources;
+    }
+
+    private static RecorderOptions BuildOptions(StartConfig config, List<RecordingSourceBase> sources)
+    {
+        var defaults = RecorderOptions.Default;
+        var options = new RecorderOptions
+        {
+            LogOptions = new LogOptions
+            {
+                IsLogEnabled = false,
+                LogSeverityLevel = LogLevel.Error,
+                LogFilePath = defaults.LogOptions?.LogFilePath ?? "",
+            },
+            SnapshotOptions = new SnapshotOptions
+            {
+                SnapshotsWithVideo = false,
+                SnapshotsIntervalMillis = defaults.SnapshotOptions?.SnapshotsIntervalMillis ?? 1000,
+                SnapshotsDirectory = defaults.SnapshotOptions?.SnapshotsDirectory ?? "",
+                SnapshotFormat = defaults.SnapshotOptions?.SnapshotFormat ?? ImageFormat.PNG,
+            },
+            OverlayOptions = new OverLayOptions(),
+            MouseOptions = new MouseOptions
+            {
+                IsMousePointerEnabled = false,
+                IsMouseClicksDetected = false,
+                MouseClickDetectionMode = MouseDetectionMode.Polling,
+            },
+            AudioOptions = new AudioOptions(),
+            OutputOptions = new OutputOptions
+            {
+                RecorderMode = RecorderMode.Video,
+                Stretch = StretchMode.Uniform,
+                IsVideoCaptureEnabled = true,
+            },
+            SourceOptions = new SourceOptions
+            {
+                RecordingSources = sources,
+            },
+            VideoEncoderOptions = new VideoEncoderOptions(),
+        };
+
+        int codecBits = (config.Preference >> 15) & 0x3;
+        int qualityIndex = Compat.Clamp((config.Preference >> 12) & 0x7, 0, 6);
+        bool hardware = (config.Preference & PreferenceHardware) != 0;
+
+        var video = options.VideoEncoderOptions;
+        video.IsFragmentedMp4Enabled = true;
+        video.IsMp4FastStartEnabled = false;
+        video.IsHardwareEncodingEnabled = hardware;
+        video.IsLowLatencyEnabled = true;
+        video.IsThrottlingDisabled = false;
+        video.IsFixedFramerate = true;
+        video.Framerate = config.Fps;
+        video.Bitrate = config.BitrateKbps * 1000;
+        video.Quality = 55 + qualityIndex * 5;
+
+        if (codecBits == 1)
+        {
+            video.Encoder = new H265VideoEncoder { BitrateMode = H265BitrateControlMode.CBR };
+        }
+        else
+        {
+            if (codecBits == 3)
+                Logger.Warn("[Engine] AV1 is not exposed by ScreenRecorderLib; using H.264 instead.");
+            video.Encoder = new H264VideoEncoder
+            {
+                BitrateMode = H264BitrateControlMode.UnconstrainedVBR,
+                EncoderProfile = H264Profile.High,
+            };
+        }
+
+        ApplyOutputSize(config, options.OutputOptions);
+        ApplyAudio(config, options.AudioOptions);
+        return options;
+    }
+
+    private static void ApplyOutputSize(StartConfig config, OutputOptions output)
+    {
+        if (config.OutputWidthCap <= 0 || config.OutputHeightCap <= 0) return;
+
+        var screens = System.Windows.Forms.Screen.AllScreens;
+        var screen = config.MonitorIndex >= 0 && config.MonitorIndex < screens.Length
+            ? screens[config.MonitorIndex]
+            : System.Windows.Forms.Screen.PrimaryScreen;
+        if (screen == null) return;
+
+        int sourceW = Math.Max(1, screen.Bounds.Width);
+        int sourceH = Math.Max(1, screen.Bounds.Height);
+        double scale = Math.Min(1.0,
+            Math.Min(config.OutputWidthCap / (double)sourceW, config.OutputHeightCap / (double)sourceH));
+        if (scale >= 0.999) return;
+
+        output.OutputFrameSize = new ScreenSize(
+            Math.Max(16, Math.Round(sourceW * scale)),
+            Math.Max(16, Math.Round(sourceH * scale)));
+    }
+
+    private static void ApplyAudio(StartConfig config, AudioOptions audio)
+    {
+        bool appAudio = (config.CaptureOptions & ApplicationLocalAudio) != 0;
+        bool systemAudio = config.CaptureAudio && !appAudio;
+        audio.IsAudioEnabled = systemAudio || config.CaptureMic;
+        audio.Bitrate = AudioBitrateFromKbps(AudioBitrateKbps(config.CaptureOptions));
+        audio.Channels = AudioChannels.Stereo;
+        audio.MasterVolume = 1f;
+        audio.AudioSources = new List<AudioSourceBase>();
+
+        if (systemAudio)
+        {
+            var loopback = LoopbackAudioSource.Default;
+            if (loopback != null)
+            {
+                audio.AudioSources.Add(loopback);
+            }
+            else
+            {
+                var device = Recorder.GetSystemAudioLoopbackDevices().FirstOrDefault();
+                if (device != null && !string.IsNullOrEmpty(device.DeviceName))
+                    audio.AudioSources.Add(new LoopbackAudioSource(device.DeviceName));
+            }
+        }
+
+        if (config.CaptureMic)
+        {
+            audio.AudioSources.Add(BuildMicrophoneSource(config.MicDevice));
+        }
+        else if (appAudio && config.TargetWindow != IntPtr.Zero)
+        {
+            int pid = ProcessIdFromWindow(config.TargetWindow);
+            if (pid > 0) audio.AudioSources.Add(new ProcessAudioSource(pid));
+        }
+    }
+
+    private static AudioSourceBase BuildMicrophoneSource(string requested)
+    {
+        if (requested.Length > 0)
+        {
+            var match = Recorder.GetSystemAudioCaptureDevices().FirstOrDefault(d =>
+                string.Equals(d.FriendlyName, requested, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(d.DeviceName, requested, StringComparison.OrdinalIgnoreCase));
+            if (match != null)
+                return new CaptureAudioSource(match.DeviceName) { ForceMono = false, InputDeviceMasterChannel = 0 };
+        }
+
+        return CaptureAudioSource.Default ?? new CaptureAudioSource();
+    }
+
+    private static ScreenRecorderLib.AudioBitrate AudioBitrateFromKbps(int kbps) => kbps switch
+    {
+        96 => ScreenRecorderLib.AudioBitrate.bitrate_96kbps,
+        128 => ScreenRecorderLib.AudioBitrate.bitrate_128kbps,
+        192 => ScreenRecorderLib.AudioBitrate.bitrate_192kbps,
+        _ => ScreenRecorderLib.AudioBitrate.bitrate_160kbps,
+    };
+
+    private static int AudioBitrateKbps(uint options)
+    {
+        int index = (int)((options >> 8) & 0x3);
+        return new[] { 96, 128, 160, 192 }[Math.Max(0, Math.Min(3, index))];
+    }
+
+    private static string CodecName(int preference)
+    {
+        int codec = (preference >> 15) & 0x3;
+        bool hardware = (preference & PreferenceHardware) != 0;
+        return codec switch
+        {
+            1 => hardware ? "H.265/HEVC (hardware)" : "H.265/HEVC (software)",
+            3 => "H.264/AV1 fallback",
+            _ => hardware ? "H.264/AVC (hardware)" : "H.264/AVC (software)",
+        };
+    }
+
+    private static string? DisplayDeviceName(int index)
+    {
+        try
+        {
+            var displays = Recorder.GetDisplays();
+            if (index >= 0 && index < displays.Count && !string.IsNullOrEmpty(displays[index].DeviceName))
+                return displays[index].DeviceName;
+
+            var screens = System.Windows.Forms.Screen.AllScreens;
+            if (index >= 0 && index < screens.Length) return screens[index].DeviceName;
+
+            return displays.FirstOrDefault()?.DeviceName ?? screens.FirstOrDefault()?.DeviceName;
+        }
+        catch
+        {
+            return System.Windows.Forms.Screen.AllScreens.FirstOrDefault()?.DeviceName;
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    private static int ProcessIdFromWindow(IntPtr window)
+    {
+        try
+        {
+            GetWindowThreadProcessId(window, out uint pid);
+            return pid > 0 && pid <= int.MaxValue ? (int)pid : 0;
+        }
+        catch { return 0; }
+    }
+
+    private void WireEvents(Recorder recorder)
+    {
+        recorder.OnFrameRecorded += (_, args) =>
+        {
+            if (!ReferenceEquals(_recorder, recorder)) return;
+            Interlocked.Exchange(ref _lastFrameTimestamp, args.Timestamp);
+            long frame = Interlocked.Increment(ref _framesEncoded);
+            if (frame % 15 == 0) Interlocked.Increment(ref _healthHeartbeat);
+        };
+        recorder.OnAudioPacketRecorded += (_, _) =>
+        {
+            if (!ReferenceEquals(_recorder, recorder)) return;
+            Interlocked.Increment(ref _audioFrames);
+            Interlocked.Increment(ref _audioGotFrames);
+            Interlocked.Increment(ref _audioEvents);
+        };
+        recorder.OnStatusChanged += (_, args) =>
+        {
+            if (!ReferenceEquals(_recorder, recorder)) return;
+            if (args.Status == RecorderStatus.Paused) _paused = true;
+            else if (args.Status == RecorderStatus.Recording) _paused = false;
+        };
+        recorder.OnRecordingFailed += (_, args) =>
+        {
+            if (!ReferenceEquals(_recorder, recorder)) return;
+            _hasError = true;
+            _isBuffering = false;
+            LastStartError = string.IsNullOrWhiteSpace(args.Error)
+                ? "ScreenRecorderLib recording failed."
+                : args.Error;
+            Logger.Error($"[Engine] Recording failed: {LastStartError}");
+        };
+        recorder.OnRecordingComplete += (_, _) =>
+        {
+            if (!ReferenceEquals(_recorder, recorder)) return;
+            _isBuffering = false;
+            if (!_stopping)
+            {
+                _hasError = true;
+                Logger.Warn("[Engine] Recording completed unexpectedly.");
+            }
+        };
     }
 
     public void StopBuffering()
     {
-        lock (_opLock)
-        {
-            if (_engine != IntPtr.Zero)
-            {
-                try { IrNative.IR_Stop(_engine); } catch { }
-            }
-            OverlayBridge.SetCapture(false, 60);
-            Logger.Info("[Engine] Buffering stopped");
-        }
+        lock (_opLock) { StopCore(); }
     }
+
+    private void StopCore()
+    {
+        var recorder = _recorder;
+        var ring = _ring;
+        _recorder = null;
+        _ring = null;
+        _isBuffering = false;
+        _paused = false;
+        _stopping = true;
+
+        if (recorder != null)
+        {
+            try { recorder.Stop(); }
+            catch (Exception ex) { Logger.Warn($"[Engine] Stop failed: {ex.Message}"); }
+            try { recorder.Dispose(); }
+            catch { }
+        }
+
+        if (ring != null) RetireStream(ring);
+        DisposeRetiredStreamsIfIdle();
+        Logger.Info("[Engine] Buffering stopped");
+    }
+
     public void SetPaused(bool paused)
     {
         lock (_opLock)
         {
-            if (_engine != IntPtr.Zero) IrNative.IR_SetPaused(_engine, paused ? 1 : 0);
+            var recorder = _recorder;
+            if (recorder == null || !_isBuffering) return;
+            try
+            {
+                if (paused && !_paused) recorder.Pause();
+                else if (!paused && _paused) recorder.Resume();
+                _paused = paused;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[Engine] Pause/resume failed: {ex.Message}");
+            }
         }
     }
 
@@ -185,30 +496,37 @@ public sealed class ReplayEngine : IDisposable
     {
         lock (_opLock)
         {
-            if (_engine == IntPtr.Zero) return false;
-            if (canvasWidth > 0 && canvasHeight > 0)
-                IrNative.IR_SetCanvasHint(_engine, canvasWidth, canvasHeight);
-            int rc = IrNative.IR_SetCaptureSource(_engine, (int)method, monitorIndex, window, options);
-            if (rc != IrNative.OK)
+            var config = _config;
+            if (config == null) return false;
+
+            var next = config with
             {
+                Method = method,
+                MonitorIndex = monitorIndex,
+                TargetWindow = window,
+                CaptureOptions = options,
+                CanvasWidth = canvasWidth,
+                CanvasHeight = canvasHeight,
+            };
+            bool ok = StartCore(next);
+            if (ok)
+                Logger.Info($"[Engine] Capture switched to {method} (display {monitorIndex}, window 0x{window.ToInt64():X}).");
+            else
                 LastStartError = GetLastErrorMessage();
-                Logger.Warn($"[Engine] Switching capture to {method} failed (rc={rc}). {LastStartError}");
-                return false;
-            }
-            Logger.Info($"[Engine] Capture switched to {method} (display {monitorIndex}, window 0x{window.ToInt64():X}).");
-            return true;
+            return ok;
         }
     }
 
     public int SaveReplay(string outPath, int secondsBack)
     {
-        lock (_opLock)
+        int rc = BeginSaveReplay(outPath, secondsBack, out ulong jobId);
+        if (rc != SaveOk) return rc;
+
+        while (true)
         {
-            if (_engine == IntPtr.Zero) return SaveFailed;
-            if (string.IsNullOrWhiteSpace(outPath)) return SaveFailed;
-            int rc = IrNative.IR_Save(_engine, outPath, Math.Max(secondsBack, 1));
-            Logger.Info($"[Engine] IR_Save('{outPath}', {secondsBack}s) -> rc={rc}");
-            return rc;
+            if (!TryPollSave(jobId, out _, out int result)) return SaveFailed;
+            if (result != SavePending) return result;
+            Thread.Sleep(50);
         }
     }
 
@@ -217,20 +535,40 @@ public sealed class ReplayEngine : IDisposable
         jobId = 0;
         lock (_opLock)
         {
-            if (_engine == IntPtr.Zero || string.IsNullOrWhiteSpace(outPath)) return SaveFailed;
-            try
+            var stream = _ring;
+            if (stream == null || !_isBuffering || stream.FragmentCount == 0 || stream.DurationSeconds < 0.4)
+                return SaveNotEnoughData;
+            if (string.IsNullOrWhiteSpace(outPath)) return SaveFailed;
+
+            ulong id = ++_nextJobId;
+            var job = new SaveJob { Id = id, Stream = stream };
+            _saveJobs[id] = job;
+            jobId = id;
+
+            string path = outPath;
+            int seconds = Math.Max(1, secondsBack);
+            job.Task = Task.Run(() =>
             {
-                int rc = IrNative.IR_BeginSave(_engine, outPath, Math.Max(secondsBack, 1), out jobId);
-                string detail = rc == SaveOk ? "" : $"; {GetLastErrorMessage()}";
-                Logger.Info($"[Engine] IR_BeginSave('{outPath}', {secondsBack}s, job {jobId}) -> rc={rc}{detail}");
-                return rc;
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("[Engine] IR_BeginSave failed", ex);
-                jobId = 0;
-                return SaveFailed;
-            }
+                try
+                {
+                    job.Progress = 5;
+                    stream.SaveReplay(path, seconds);
+                    job.Progress = 100;
+                    job.Result = SaveOk;
+                    Logger.Info($"[Engine] Replay saved to '{path}'.");
+                }
+                catch (Exception ex)
+                {
+                    job.Progress = 100;
+                    job.Result = SaveFailed;
+                    Logger.Error("[Engine] Replay save failed", ex);
+                }
+                finally
+                {
+                    DisposeRetiredStreamsIfIdle();
+                }
+            });
+            return SaveOk;
         }
     }
 
@@ -238,23 +576,12 @@ public sealed class ReplayEngine : IDisposable
     {
         progress = -1;
         result = SaveFailed;
-        if (_engine == IntPtr.Zero || jobId == 0) return false;
-        try
+        lock (_opLock)
         {
-            int pollRc = IrNative.IR_PollSave(_engine, jobId, out progress, out result);
-            bool alive = pollRc == IrNative.OK;
-            if (!alive)
-            {
-                progress = -1;
-                result = SaveFailed;
-            }
-            return alive;
-        }
-        catch
-        {
-            progress = -1;
-            result = SaveFailed;
-            return false;
+            if (!_saveJobs.TryGetValue(jobId, out var job)) return false;
+            progress = job.Progress;
+            result = job.Result;
+            return true;
         }
     }
 
@@ -262,8 +589,13 @@ public sealed class ReplayEngine : IDisposable
     {
         get
         {
-            try { return _engine == IntPtr.Zero ? -1 : IrNative.IR_SaveProgress(); }
-            catch { return -1; }
+            lock (_opLock)
+            {
+                int progress = 0;
+                foreach (var job in _saveJobs.Values)
+                    progress = Math.Max(progress, job.Progress);
+                return progress;
+            }
         }
     }
 
@@ -271,52 +603,33 @@ public sealed class ReplayEngine : IDisposable
         out long framesEncoded, out long framesDropped, out bool hasError,
         out long audioFrames, out long audioEvents, out long audioGotFrames, out long healthHeartbeat)
     {
-        if (_engine == IntPtr.Zero)
+        lock (_opLock)
         {
-            isBuffering = false;
-            segmentCount = 0;
-            ringSeconds = 0;
-            framesEncoded = 0;
-            framesDropped = 0;
+            isBuffering = _isBuffering && _recorder != null;
+            segmentCount = _ring?.FragmentCount ?? 0;
+            ringSeconds = _config?.RingSeconds ?? 0;
+            framesEncoded = Interlocked.Read(ref _framesEncoded);
+            framesDropped = Interlocked.Read(ref _framesDropped);
             hasError = _hasError;
-            audioFrames = 0;
-            audioEvents = 0;
-            audioGotFrames = 0;
-            healthHeartbeat = 0;
-            return;
+            audioFrames = Interlocked.Read(ref _audioFrames);
+            audioEvents = Interlocked.Read(ref _audioEvents);
+            audioGotFrames = Interlocked.Read(ref _audioGotFrames);
+            healthHeartbeat = Interlocked.Read(ref _healthHeartbeat);
         }
-
-        int ib, rs, he;
-        long fe, fd, af, ae, agf, hb;
-        IrNative.IR_GetStatus(_engine, out ib, out rs, out fe, out fd, out he, out af, out ae, out agf, out hb);
-        isBuffering = ib != 0;
-        segmentCount = 0;
-        ringSeconds = rs;
-        framesEncoded = fe;
-        framesDropped = fd;
-        hasError = he != 0 || _hasError;
-        audioFrames = af;
-        audioEvents = ae;
-        audioGotFrames = agf;
-        healthHeartbeat = hb;
     }
 
     public bool TryGetTelemetry(out long captured, out long paced, out long rejected,
         out long encoded, out long dropped, out int encoder, out long lastPts)
     {
-        captured = paced = rejected = encoded = dropped = lastPts = 0;
-        encoder = 0;
-        if (_engine == IntPtr.Zero) return false;
-        try
+        lock (_opLock)
         {
-            IrNative.IR_GetTelemetry(_engine, out captured, out paced, out rejected,
-                out encoded, out dropped, out encoder, out lastPts);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"[Engine] IR_GetTelemetry failed: {ex.Message}");
-            return false;
+            captured = encoded = Interlocked.Read(ref _framesEncoded);
+            paced = captured;
+            rejected = 0;
+            dropped = Interlocked.Read(ref _framesDropped);
+            encoder = (_config?.Preference ?? 0) & PreferenceHardware;
+            lastPts = Interlocked.Read(ref _lastFrameTimestamp);
+            return _recorder != null;
         }
     }
 
@@ -324,19 +637,8 @@ public sealed class ReplayEngine : IDisposable
         out double submitMs, out double snapshotMs, out double unmapMs, out long frames)
     {
         mapMs = encodeMs = renderMs = submitMs = snapshotMs = unmapMs = 0;
-        frames = 0;
-        if (_engine == IntPtr.Zero) return false;
-        try
-        {
-            IrNative.IR_GetTiming(_engine, out mapMs, out encodeMs, out renderMs,
-                out submitMs, out snapshotMs, out unmapMs, out frames);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"[Engine] IR_GetTiming failed: {ex.Message}");
-            return false;
-        }
+        frames = Interlocked.Read(ref _framesEncoded);
+        lock (_opLock) return _recorder != null;
     }
 
     public bool TryGetAudioDiagnostics(int which, out long activateHr, out long initHr,
@@ -344,61 +646,31 @@ public sealed class ReplayEngine : IDisposable
         out int isFloat, out int convertFailures, out long lastFailHr)
     {
         activateHr = initHr = startHr = lastFailHr = 0;
-        tag = rate = channels = bits = isFloat = convertFailures = 0;
-        if (_engine == IntPtr.Zero) return false;
-        try
-        {
-            IrNative.IR_AudioDiagnostics(_engine, which, out activateHr, out initHr,
-                out startHr, out tag, out rate, out channels, out bits, out isFloat,
-                out convertFailures, out lastFailHr);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"[Engine] IR_AudioDiagnostics failed: {ex.Message}");
-            return false;
-        }
+        tag = 0;
+        rate = 48000;
+        channels = 2;
+        bits = 16;
+        isFloat = 0;
+        convertFailures = 0;
+        lock (_opLock) return _recorder != null;
     }
 
     public string DescribeFailure()
     {
-        if (_engine == IntPtr.Zero) return "engine not initialised";
-        try
-        {
-            int last = IrNative.IR_LastHresult(_engine);
-            int stage = IrNative.IR_LastFailStage(_engine);
-            int failHr = IrNative.IR_LastFailHr(_engine);
-            int capHr = IrNative.IR_LastCaptureHr(_engine);
-            int method = IrNative.IR_ActiveCaptureMethod(_engine);
-            string methodName = method switch
-            {
-                0 => "WGC",
-                1 => "DXGI",
-                3 => "graphics hook",
-                _ => $"method {method}"
-            };
-            string err = GetLastErrorMessage();
-            if (err.Length > 0) err = $"; {err}";
-            return $"source={methodName}, capture=0x{capHr:X8}, last=0x{last:X8}, " +
-                   $"stage={stage}, fail=0x{failHr:X8}{err}";
-        }
-        catch (Exception ex)
-        {
-            return $"diagnostics unavailable: {ex.Message}";
-        }
+        string message = GetLastErrorMessage();
+        return message.Length > 0 ? message : "ScreenRecorderLib engine is running";
     }
 
     public static List<(IntPtr Handle, string Title)> EnumerateWindows()
     {
-        var result = new List<(IntPtr Handle, string Title)>();
+        var result = new List<(IntPtr, string)>();
         try
         {
-            int count = IrNative.IR_GetWindowCount();
-            for (int i = 0; i < count; i++)
+            foreach (var window in Recorder.GetWindows())
             {
-                var title = new StringBuilder(512);
-                IrNative.IR_GetWindowInfo(i, out IntPtr handle, title, title.Capacity, out _, out _);
-                if (handle != IntPtr.Zero && title.Length > 0) result.Add((handle, title.ToString()));
+                if (window.Handle == IntPtr.Zero || string.IsNullOrWhiteSpace(window.Title)) continue;
+                if (!window.IsValidWindow() || window.IsMinmimized()) continue;
+                result.Add((window.Handle, window.Title));
             }
         }
         catch (Exception error) { Logger.Warn($"[Engine] Window enumeration failed: {error.Message}"); }
@@ -409,9 +681,11 @@ public sealed class ReplayEngine : IDisposable
     {
         try
         {
-            var sb = new StringBuilder(256);
-            IrNative.IR_GetMonitorInfo(index, sb, sb.Capacity, out int width, out int height);
-            return (width, height);
+            var screens = System.Windows.Forms.Screen.AllScreens;
+            if (index >= 0 && index < screens.Length)
+                return (screens[index].Bounds.Width, screens[index].Bounds.Height);
+            var primary = System.Windows.Forms.Screen.PrimaryScreen;
+            return primary == null ? (1920, 1080) : (primary.Bounds.Width, primary.Bounds.Height);
         }
         catch (Exception ex)
         {
@@ -425,18 +699,11 @@ public sealed class ReplayEngine : IDisposable
         var result = new List<(int, string)>();
         try
         {
-            int count = IrNative.IR_GetMonitorCount();
-            for (int i = 0; i < count; ++i)
-            {
-                var sb = new StringBuilder(256);
-                IrNative.IR_GetMonitorInfo(i, sb, sb.Capacity, out _, out _);
-                result.Add((i, sb.ToString()));
-            }
+            var screens = System.Windows.Forms.Screen.AllScreens;
+            for (int i = 0; i < screens.Length; ++i)
+                result.Add((i, string.IsNullOrEmpty(screens[i].DeviceName) ? $"Display {i + 1}" : screens[i].DeviceName));
         }
-        catch (Exception ex)
-        {
-            Logger.Warn($"[Engine] EnumerateMonitors failed: {ex.Message}");
-        }
+        catch (Exception ex) { Logger.Warn($"[Engine] EnumerateMonitors failed: {ex.Message}"); }
         return result;
     }
 
@@ -445,94 +712,36 @@ public sealed class ReplayEngine : IDisposable
         var result = new List<string>();
         try
         {
-            int count = IrNative.IR_GetMicDeviceCount();
-            for (int i = 0; i < count; ++i)
+            foreach (var device in Recorder.GetSystemAudioCaptureDevices())
             {
-                var sb = new StringBuilder(512);
-                IrNative.IR_GetMicDeviceName(i, sb, sb.Capacity);
-                string name = sb.ToString().Trim();
-                if (name.Length > 0 && !result.Contains(name)) result.Add(name);
+                string name = device.FriendlyName?.Trim() ?? "";
+                if (name.Length > 0 && !result.Contains(name, StringComparer.OrdinalIgnoreCase)) result.Add(name);
             }
         }
-        catch (Exception ex)
-        {
-            Logger.Warn($"[Engine] EnumerateMicrophones failed: {ex.Message}");
-        }
+        catch (Exception ex) { Logger.Warn($"[Engine] EnumerateMicrophones failed: {ex.Message}"); }
         return result;
     }
 
     public bool TryGetMicStatus(out long micFrames, out long micEvents, out long micGotFrames,
         out long micFailHr, out int sysPeak, out int micPeak, out string activeName)
     {
-        micFrames = 0;
-        micEvents = 0;
-        micGotFrames = 0;
-        micFailHr = 0;
-        sysPeak = 0;
-        micPeak = 0;
-        activeName = "";
-        if (_engine == IntPtr.Zero) return false;
-        try
+        lock (_opLock)
         {
-            var sb = new StringBuilder(512);
-            IrNative.IR_MicStatus(_engine, out micFrames, out micEvents, out micGotFrames,
-                out micFailHr, out sysPeak, out micPeak, sb, sb.Capacity);
-            activeName = sb.ToString().Trim();
-            return true;
+            bool enabled = _config?.CaptureMic == true;
+            activeName = enabled ? (_config!.MicDevice.Length > 0 ? _config.MicDevice : "default") : "";
+            micFrames = enabled ? Interlocked.Read(ref _audioFrames) : 0;
+            micEvents = enabled ? Interlocked.Read(ref _audioEvents) : 0;
+            micGotFrames = enabled ? Interlocked.Read(ref _audioGotFrames) : 0;
+            micFailHr = 0;
+            sysPeak = 0;
+            micPeak = 0;
+            return _recorder != null;
         }
-        catch (Exception ex)
-        {
-            Logger.Warn($"[Engine] IR_MicStatus failed: {ex.Message}");
-            return false;
-        }
-    }
-
-    private void ReportMicStartup(string requested)
-    {
-        if (!TryGetMicStatus(out _, out _, out long got, out long failHr, out int sysPeak,
-            out int micPeak, out string active))
-        {
-            Logger.Warn("[Engine] Microphone capture requested but engine status is unavailable.");
-            return;
-        }
-
-        if (failHr != 0)
-        {
-            string reason = failHr switch
-            {
-                -1 => "COM could not be initialised on the capture thread",
-                -2 => "the capture stream stopped or could not be opened",
-                -3 => "no capture device matched and there is no default",
-                _ => $"internal error {failHr}",
-            };
-            Logger.Error($"[Engine] Microphone capture failed: {reason}.");
-            return;
-        }
-
-        if (active.Length == 0)
-        {
-            Logger.Warn($"[Engine] Microphone capture requested ('{requested}') but no device is open.");
-            return;
-        }
-
-        if (requested.Length > 0 && !string.Equals(active, requested, StringComparison.OrdinalIgnoreCase))
-            Logger.Warn($"[Engine] Microphone '{requested}' is unavailable, using '{active}' instead.");
-        else
-            Logger.Info($"[Engine] Microphone capture: '{active}'.");
-
-        if (got == 0)
-            Logger.Warn($"[Engine] Microphone '{active}' has not delivered any audio yet; " +
-                        "check the Windows privacy setting for microphone access and that no other app is holding it exclusively.");
-        else if (micPeak == 0)
-            Logger.Warn($"[Engine] Microphone '{active}' is delivering silence " +
-                        $"(system audio peak={sysPeak}); it will be recorded but muted.");
-        else
-            Logger.Info($"[Engine] Microphone '{active}' peak={micPeak}, system audio peak={sysPeak}.");
     }
 
     public static bool IsDxgiSupported()
     {
-        try { return IrNative.IR_IsDxgiSupported() != 0; }
+        try { return Recorder.GetDisplays().Count > 0; }
         catch { return false; }
     }
 
@@ -540,14 +749,68 @@ public sealed class ReplayEngine : IDisposable
     {
         lock (_opLock)
         {
-            StopBuffering();
-            if (_engine != IntPtr.Zero)
-            {
-                try { IrNative.IR_Destroy(_engine); } catch { }
-                _engine = IntPtr.Zero;
-            }
+            StopCore();
+            _saveJobs.Clear();
+            foreach (var stream in _retiredStreams) TryDeleteStream(stream);
+            _retiredStreams.Clear();
         }
     }
 
     public void Dispose() => Shutdown();
+
+    private void RetireStream(FragmentedMp4ReplayStream stream)
+    {
+        if (!_retiredStreams.Contains(stream)) _retiredStreams.Add(stream);
+    }
+
+    private void DisposeRetiredStreamsIfIdle()
+    {
+        List<FragmentedMp4ReplayStream>? dispose = null;
+        lock (_opLock)
+        {
+            foreach (var stream in _retiredStreams.ToArray())
+            {
+                bool inUse = _saveJobs.Values.Any(j => j.Result == SavePending && ReferenceEquals(j.Stream, stream));
+                if (inUse) continue;
+                _retiredStreams.Remove(stream);
+                (dispose ??= new List<FragmentedMp4ReplayStream>()).Add(stream);
+            }
+        }
+        if (dispose == null) return;
+        foreach (var stream in dispose) TryDeleteStream(stream);
+    }
+
+    private static void TryDeleteStream(FragmentedMp4ReplayStream stream)
+    {
+        try { stream.Dispose(); }
+        catch { }
+    }
+
+    private sealed record StartConfig
+    {
+        public int MonitorIndex { get; init; }
+        public int RingSeconds { get; init; }
+        public int Fps { get; init; }
+        public int BitrateKbps { get; init; }
+        public bool CaptureAudio { get; init; }
+        public int Preference { get; init; }
+        public CaptureMethod Method { get; init; }
+        public bool CaptureMic { get; init; }
+        public string MicDevice { get; init; } = "";
+        public IntPtr TargetWindow { get; init; }
+        public uint CaptureOptions { get; init; }
+        public int OutputWidthCap { get; init; }
+        public int OutputHeightCap { get; init; }
+        public int CanvasWidth { get; init; }
+        public int CanvasHeight { get; init; }
+    }
+
+    private sealed class SaveJob
+    {
+        public ulong Id { get; init; }
+        public FragmentedMp4ReplayStream Stream { get; init; } = null!;
+        public Task Task { get; set; } = Task.CompletedTask;
+        public int Progress { get; set; }
+        public int Result { get; set; } = SavePending;
+    }
 }

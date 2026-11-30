@@ -4,7 +4,7 @@ Instant Replay is a free, open-source replay recorder. This document describes t
 
 ## What the app does
 
-- Captures the screen and audio continuously while recording is running, and keeps the most recent 30, 60 or 120 seconds in memory.
+- Captures the screen and audio continuously while recording is running, and keeps the most recent 30, 60 or 120 seconds in a bounded temporary fragmented-MP4 file.
 - Writes an MP4 video file to disk only when you save a replay (hotkey, button or tray menu). Existing output files are not overwritten or deleted by a failed save.
 - Whole Desktop captures the selected monitor and system audio, without game detection or focus rules.
 - Game Capture captures eligible foreground games from an offline catalog and user-added executable/title rules. Changing to another eligible window clears the old buffer and changes process-audio capture to that window's process tree. Unlisted foreground apps pause game video/audio; returning to the same game resumes the retained buffer. Closing the captured window clears its buffer and returns to waiting.
@@ -12,14 +12,14 @@ Instant Replay is a free, open-source replay recorder. This document describes t
 - An enabled microphone keeps recording during game pauses. Saved footage holds the last game image during that interval to preserve audio synchronization. Stop replay or disable microphone recording when microphone capture is unwanted.
 - Game Capture uses Windows process-loopback audio (build 20348+). It never silently substitutes system audio when process capture fails. Process trees can include audio from child processes. Whole Desktop audio can include every application.
 - Game Capture recreates its session and discards the buffered replay after a settled window-mode, size or display change. It rechecks foreground eligibility before restarting and does not switch to desktop capture when a game session fails.
-- Detection checks only the foreground window, using an immutable executable index and bounded process-name cache. It reads window metadata, executable paths, window properties and loaded-module names using Win32 APIs. It does not read game memory, run selected executables or require elevated privileges.
-- For supported Direct3D 9/11/12 and OpenGL games, only `overlay_hook.dll` is loaded into the game process to draw the clip card; `capture_hook.dll` is shipped but is not injected for video capture. Injection uses a `WH_GETMESSAGE` hook on the game's window thread; it creates no remote threads, installs no keyboard or mouse hooks and does not read or store captured frames. Games on the bundled anti-cheat list, or games where a known anti-cheat module is detected, are never injected and use the external popup. If the anti-cheat list cannot be loaded, injection is disabled.
+- Detection checks only the foreground window, using an immutable executable index and bounded process-name cache. It reads window metadata, executable paths and window properties using Win32 APIs. It does not read game memory, run selected executables or require elevated privileges.
+- No code is injected into games. ScreenRecorderLib captures windows through Windows Graphics Capture or DXGI Desktop Duplication from the app process, and clip notifications use the external WPF-UI popup.
 - Built-in Minecraft Java/client rules match `java.exe` or `javaw.exe`, a recognized game/client title, and a native `LWJGL`, `GLFW30` or `SDL_app` game-window class. A launcher title or Java executable alone does not authorize capture. Audio is scoped to the actual game process tree. Window classes and titles are selection hints, not signed application identities; explicit custom rules retain their user-defined scope.
 - Registers one global hotkey (default `Ctrl + Numpad *`). It does not install a keyboard hook and does not read keystrokes.
 - Runs as a normal user process (`asInvoker`), with a tray icon. Save successes and failures show a transient popup above other windows without activating it. It requests exclusion from screen captures, although Windows capture exclusion is not a security guarantee. The external popup does not inject into games; exclusive fullscreen visibility is best effort.
 - A named mutex allows one running instance. Additional launches signal the existing window and exit before creating a capture engine. An abandoned mutex can be acquired after a crash; the app does not periodically terminate other processes by name.
 - Optionally starts with Windows through a per-user `Run` registry entry (`--tray`).
-- Shows a memory warning if the native capture buffer's memory usage stays high, and writes a log file to `%TEMP%`.
+- Shows a warning if capture stops producing frames, and writes a log file to `%TEMP%`.
 
 ## What the app does not do
 
@@ -27,7 +27,7 @@ Instant Replay is a free, open-source replay recorder. This document describes t
 - No telemetry, analytics or tracking.
 - No background services or scheduled tasks.
 - No modification of system files or Windows settings beyond its own registry entries.
-- The app targets .NET Framework 4.8 and requires WebView2 for local replay playback. It uses no Java helpers or virtual audio drivers; encoding and MP4 writing use Windows Media Foundation.
+- The app targets .NET Framework 4.8 and requires WebView2 for local replay playback. It uses no Java helpers or virtual audio drivers; recording and MP4 writing use ScreenRecorderLib.
 
 The GitHub button opens the project's page in your browser; an interactive installer can also open it after installation. When the WebView2 Runtime is missing, a persistent warning has a **Download WebView2** button that opens Microsoft's official Runtime download page. The app does not automatically download or install WebView2.
 
@@ -39,19 +39,15 @@ Installing requires an explicit **Download and install** or **Update now** actio
 
 An in-app reminder can also offer **Update now** and **Not now**, at most once every 24 hours. Its timestamp is persisted independently of update checks. It waits until the app is in foreground use. Declining performs no download, installation, or capture restart; choosing **Update now** authorizes the same verified installer flow.
 
-A locally generated, temporary PowerShell helper runs without a visible console, waits for the app to exit, requests elevation for the NSIS installer, and reopens the app under the original user after the installer exits. The helper uses `-NoProfile -NonInteractive -ExecutionPolicy Bypass` for its own locally written script; it does not change the machine's execution-policy settings or download scripts. Administrator approval remains controlled by Windows. Installation clears the current in-memory replay buffer. Download cancellation leaves capture running. No updater service or scheduled task is installed.
+A locally generated, temporary PowerShell helper runs without a visible console, waits for the app to exit, requests elevation for the NSIS installer, and reopens the app under the original user after the installer exits. The helper uses `-NoProfile -NonInteractive -ExecutionPolicy Bypass` for its own locally written script; it does not change the machine's execution-policy settings or download scripts. Administrator approval remains controlled by Windows. Installation clears the current replay buffer. Download cancellation leaves capture running. No updater service or scheduled task is installed.
 
 ## Capture implementation
 
-The native C++ DLL uses Windows Graphics Capture, DXGI, D3D11, Media Foundation and WASAPI directly. Video scaling and NV12 conversion use static compute-shader bytecode embedded in the engine; no shader source is compiled at runtime. Only fresh source frames are encoded, and idle presentation time is represented in the file timeline. GPU sample buffers are tracked until the encoder releases them.
-
-For supported Direct3D 9/11/12 and OpenGL games, `engine\hooks\bin\overlay_hook.dll` draws the clip card after the frame has been captured and before the game presents it. It hooks the game's present calls (D3D9/11/12 and OpenGL), draws with its own resources and does not read video frames or change game input. Loading uses a `WH_GETMESSAGE` compatibility hook on the game's window thread, and the library is never loaded into games on the anti-cheat list or games where a known anti-cheat module is detected. There is no kernel driver, service or persistent injection.
-
-Both capture methods reject duplicate and out-of-order timestamps. Capture stalls do not trigger artificial catch-up frames. Capture does not require elevation, bypass protected content, or guarantee a particular frame rate.
+ScreenRecorderLib uses Windows Graphics Capture or DXGI Desktop Duplication for video and WASAPI for audio, depending on the selected source. H.264 or HEVC frames and AAC audio are written as fragmented MP4 into a temporary file. The app keeps an initialization segment plus the recent fragments and discards older fragments as the ring fills. No shader source is compiled at runtime, no code is injected into other processes, and capture does not require elevation, bypass protected content, or guarantee a particular frame rate.
 
 Gallery previews are generated locally through Windows thumbnail services or direct extraction of a video frame. Unreadable cached previews are regenerated. Thumbnail generation does not upload video or preview images.
 
-Saving retains shared references to immutable encoded video packets while the ring continues capturing. MP4 muxing uses a reusable per-frame buffer and borrows clipped audio bytes, avoiding full-video payload copies. The engine queries Windows committed-memory availability before taking a save snapshot; insufficient headroom returns a low-memory failure before writing replay data. This guard preserves the replay buffer and does not change Windows page-file settings, terminate other applications, or guarantee recovery from system-wide exhaustion. Failure details stay in the local log.
+Saving copies a keyframe-aligned suffix of the fragmented MP4 to the chosen destination on a background task. Metadata is patched so the resulting file starts cleanly; if no suitable keyframe exists after the requested point, the save falls back to the earliest keyframe rather than writing an undecodable clip. The reader flushes the ring before copying so buffered writes are visible. Failure details stay in the local log.
 
 The app arms replay on startup and can continue while minimized to the tray. Game Capture waits for an eligible foreground target; Whole Desktop begins recording the selected monitor. Stop replay buffering from the app when capture is no longer wanted. Window filtering does not remove sensitive content inside an eligible application, and microphone input may contain ambient audio. Protected content and some fullscreen games may not be available through Windows capture APIs.
 
@@ -85,7 +81,7 @@ The uninstaller stops the app, removes the registry entries and shortcuts, then 
 
 ## Why antivirus software may flag it
 
-Screen capture, an optional in-process overlay hook, a global hotkey, and a startup entry are patterns also seen in malware. Everything the app does is in this repository.
+Screen capture, a temporary replay file, a global hotkey, and a startup entry are patterns also seen in malware. Everything the app does is in this repository.
 
 ## Reporting
 

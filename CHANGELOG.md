@@ -7,39 +7,33 @@ Newest entries go on top.
 
 ### New
 
-- **C++20 engine.** `engine_core` is built with MSVC through `engine\engine_core\build.bat` (no CMake, no external encoder SDK). The `IR_*` ABI is unchanged. Video and audio encoding, muxing and MP4 output all use Windows Media Foundation directly.
-- **GPU video pipeline.** Scaling and NV12 conversion use static compute-shader bytecode captured from the wcap pipeline, rendered through a video-thread-owned canvas, a scale pass and a staging ring read back one frame late. Output is limited-range BT.709 (BT.601 below 720p) and the stream is tagged to match. Hardware MFTs consume the NV12 textures directly; system-memory MFTs take frames from the same pipeline.
-- **Encoder detection.** The first launch (and any launch where `settings.json` has no encoder data) probes every Media Foundation MFT by pushing real frames through it, while a blurred "Detecting Encoders" overlay covers the window and blocks input. The result is stored in `settings.json` under `encoders` as true/false per codec and vendor (`h264_mf_qsv`, `hevc_mf_qsv`, `h264_mf_vp12`, `hevc_mf_vp12`, `h264_mf_nvenc`, `hevc_mf_nvenc`, `h264_mf_amf`, `hevc_mf_amf`, and the `av1_mf_*` / `*_mf_software` keys). **Advanced > Refresh encoders** runs it again, and encoders that failed detection are greyed out in the encoder list.
-- **Auto fallback chain.** Auto uses only MFTs that passed detection, in vendor order: Intel Quick Sync, Intel Gen12 / Arc (VP12), NVIDIA, AMD, then the system-memory software MFT. An explicitly chosen encoder never falls back.
-- **Media Foundation encoder options.** Rate control (CBR or peak-constrained VBR), mean and maximum bitrate, GOP size, B-frames and low-latency mode are configured through `ICodecAPI`.
-
+- **Managed capture engine.** The native C++ engine, `IR_*` ABI and injected capture/overlay DLLs are gone. Recording, AAC audio, MP4 output and replay saving now use ScreenRecorderLib 7.0.1 from managed .NET code.
+- **Fragmented-MP4 replay ring.** ScreenRecorderLib writes fragmented MP4 to a temporary file. The app keeps the initialization segment plus the recent fragments within a byte budget derived from the selected bitrate. Saves copy a keyframe-aligned suffix without re-encoding; if no keyframe exists after the requested point, the clip starts at the earliest available keyframe.
+- **Managed encoder detection.** Capability reporting maps H.264 and HEVC hardware/software support for ScreenRecorderLib. AV1 preferences fall back to H.264 because ScreenRecorderLib does not expose an AV1 encoder.
 - **Reworked home page.** A single hero card now carries the status pill, the hotkey pill, the monitor/refresh artwork and the **Save Replay** / **Start Replay** actions. Live CPU and memory cards underneath adopt the system accent colour and keep a short sparkline history; the sparklines switch to the alert colour at 90% or above.
 
 ### Fixed
 
+- **Low frame rate and distorted audio.** Replay capture now uses ScreenRecorderLib's H.264/HEVC and AAC pipeline with the configured frame rate and audio inputs instead of the failing native pipeline.
+- **Hotkey save froze the UI.** Saving runs on a background task and reports progress while the copy completes. The encoding notification no longer waits ten seconds before appearing or leaves the app stuck.
+- **Unreadable clips after ring compaction.** The ring flushes buffered writes before a second handle reads it, derives sample offsets from the fragment's current position, and patches only the saved fragment metadata.
 - **Settings page could crash while scrolling.** Every visit to Settings re-applied a staggered entrance animation that put a `CompositeTransform` on each card. That animating layer clashed with mouse-wheel scrolling inside the page's `ScrollViewer` and could take the process down with a stowed exception in `Microsoft.UI.Xaml.dll`. Settings now uses only the page-level fade.
 
 ### Changed
 
-- **MP4 output only.** A single `IMFSinkWriter` muxes compressed H.264/HEVC/AV1 video and AAC audio into MP4. Saved clips always use the `.mp4` extension; the Advanced container picker is fixed to MP4.
+- **MP4 output only.** Saved clips always use the `.mp4` extension; the Advanced container picker is fixed to MP4.
+- **No game injection.** Clip notifications use the WPF-UI popup. ScreenRecorderLib captures windows through Windows Graphics Capture or DXGI Desktop Duplication from the app process.
 - **MIT license.** The project is now licensed under the MIT License. The installer notice and documentation were updated to match.
-- **Installer keeps the install folder clean.** The whole publish payload now lives in `<install dir>\ship`, and the install root holds only an `InstantReplay.lnk` launcher and that folder; the uninstaller moved to `ship\Uninstall.exe`. Start Menu and desktop shortcuts launch `ship\InstantReplay.exe`, start with Windows and `.ir` associations use the same path, and updates keep the layout. The hook DLLs now ship and load from `engine\hooks\bin\`. Updating an older flat install migrates it into `ship` once and removes the old root files.
-- **Source layout.** Small related files were consolidated into cohesive files, each still using a single namespace:
-  - `InstantReplay.Models/CaptureModels.cs` — `CaptureMethod`, `CaptureSource`, `WindowMode`, `CaptureSurface`, `CaptureWindow`, `WindowSnapshot`
-  - `InstantReplay.Models/UpdateModels.cs` — `UpdateRelease`, `UpdateCheck`, `UpdateInstallResult`
-  - `InstantReplay.Models/VideoSettings.cs` — `EncoderPreference`, `VideoQualityProfile`
-  - `InstantReplay.Models/SaveReplayResult.cs` — now also contains `SaveReplayOutcome`
-  - `InstantReplay.GUI/Shell/TaskbarBadge.cs` — now also contains `BadgeKind`
-  - `InstantReplay.GUI/Helpers/TitleBarButtons.cs` — now also contains `Chrome`
-  - `InstantReplay.Native/IrNative.cs` — now also contains the audio endpoint COM interop (`MMDeviceEnumeratorComObject`, `IMMDeviceEnumerator`, `PropertyKey`, `IMMNotificationClient`)
-  - `InstantReplay.Services/WindowsIntegration.cs` — `WindowsTheme` and `StartupManager`
+- **Installer and release payload.** The publish payload now lives in `<install dir>\ship`, with `ScreenRecorderLib.dll` next to the managed assemblies. Native engine and hook directories are no longer built, shipped or cleaned up. The release workflow verifies the managed playback payload instead of native binaries. Updating an older flat install still migrates it into `ship` once.
+- **Source layout.** Native engine, hook and overlay sources were removed. Audio endpoint COM interop moved to `InstantReplay.Services/AudioEndpointInterop.cs`, and the fragmented-MP4 ring lives in `InstantReplay.Core/FragmentedMp4ReplayStream.cs`.
 - Temporary first-chance and `AppDomain` crash-diagnostic hooks were removed from `App.xaml.cs`.
 - **Releases are manual.** `.github/workflows/release.yml` now runs only from `workflow_dispatch`; tag pushes and published releases no longer start it. A run takes the version as input, stamps it into the app and installer, creates tag `v<version>` at the dispatched commit and publishes the GitHub Release, so the in-app updater keeps reading the latest stable release.
 
 ### Notes
 
-- Stored encoder preferences from older builds migrate to **Auto**, and saved probe results are discarded once so the new Media Foundation encoder set is detected fresh. Existing saved replays remain compatible.
-- Debug logs report the native capture buffer's memory usage, not process-wide memory usage.
+- Existing saved replays remain compatible. AV1 settings are accepted for compatibility but produce H.264 output.
+- The replay ring is a temporary fragmented-MP4 file and is discarded on exit.
+- Debug logs report capture progress and save failures; they no longer report native buffer memory usage.
 
 ## 1.6 - 2026-11-04
 

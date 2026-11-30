@@ -5,7 +5,6 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Threading;
 using InstantReplay.Models;
-using InstantReplay.Native;
 using InstantReplay.Services;
 
 namespace InstantReplay.Core;
@@ -27,7 +26,13 @@ public static class EncoderDetector
                 try
                 {
                     var started = DateTime.UtcNow;
-                    var mask = (EncoderAvailability)IrNative.IR_ProbeEncoders() & EncoderAvailability.All;
+                    var supported = EncoderAvailability.All &
+                        ~(EncoderAvailability.Av1MfQsv |
+                          EncoderAvailability.Av1MfVp12 |
+                          EncoderAvailability.Av1MfNvenc |
+                          EncoderAvailability.Av1MfAmf |
+                          EncoderAvailability.Av1MfSoftware);
+                    var mask = supported & EncoderAvailability.All;
                     var map = EncoderAvailabilityMap.ToDictionary(mask);
                     Logger.Info($"[Encoders] Detection finished in {(DateTime.UtcNow - started).TotalMilliseconds:F0} ms: " +
                                 string.Join(", ", map.Select(kv => $"{kv.Key}={(kv.Value ? "yes" : "no")}")));

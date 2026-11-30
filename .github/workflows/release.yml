@@ -54,13 +54,6 @@ jobs:
       - name: Set up MSBuild (.NET Framework 4.8)
         uses: microsoft/setup-msbuild@v2
 
-      - name: Build native engine
-        shell: cmd
-        run: |
-          call engine\engine_core\build.bat
-          if errorlevel 1 exit /b 1
-          if not exist engine\bin\engine.dll (echo engine.dll was not produced & exit /b 1)
-
       - name: Publish application
         shell: pwsh
         run: |
@@ -80,9 +73,7 @@ jobs:
           $dir = "bin/publish/win-x64"
           $required = @(
             "InstantReplay.exe",
-            "engine/bin/engine.dll",
-            "engine/hooks/bin/capture_hook.dll",
-            "engine/hooks/bin/overlay_hook.dll",
+            "ScreenRecorderLib.dll",
             "assets/games/games.json",
             "assets/games/anticheat_games.json"
           )

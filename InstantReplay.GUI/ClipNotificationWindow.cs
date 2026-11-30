@@ -228,11 +228,6 @@ public sealed class ClipNotificationWindow : Window
 
     public static void BeginEncoding()
     {
-        if (OverlayBridge.InGame)
-        {
-            OverlayBridge.BeginEncoding();
-            return;
-        }
         try
         {
             _instance ??= new ClipNotificationWindow();
@@ -262,31 +257,16 @@ public sealed class ClipNotificationWindow : Window
 
     public static void ReportProgress(int percent)
     {
-        if (OverlayBridge.InGame)
-        {
-            OverlayBridge.ReportProgress(percent);
-            return;
-        }
         _instance?.SetProgress(percent);
     }
 
     public static void Complete(int seconds)
     {
-        if (OverlayBridge.InGame)
-        {
-            OverlayBridge.Complete(seconds);
-            return;
-        }
         ShowResult(Math.Max(1, seconds), false);
     }
 
     public static void Fail()
     {
-        if (OverlayBridge.InGame)
-        {
-            OverlayBridge.Fail();
-            return;
-        }
         ShowResult(0, true);
     }
 
@@ -508,7 +488,6 @@ public sealed class ClipNotificationWindow : Window
     }
     public static void Shutdown()
     {
-        OverlayBridge.Reset();
         var window = _instance; _instance = null;
         if (window == null) return;
         window._lifetime.Stop(); window.StopFrames();
