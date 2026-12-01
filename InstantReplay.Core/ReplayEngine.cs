@@ -549,9 +549,9 @@ public sealed class ReplayEngine : IDisposable
                 catch { }
                 Logger.Debug("[Engine] StopCore: recorder disposed.");
             });
-            if (!stopTask.Wait(TimeSpan.FromSeconds(10)))
+            if (!stopTask.Wait(TimeSpan.FromSeconds(2)))
             {
-                Logger.Warn("[Engine] StopCore: recorder stop/dispose timed out after 10 seconds; abandoning recorder handle so restart can continue.");
+                Logger.Warn("[Engine] StopCore: recorder stop/dispose timed out after 2 seconds; abandoning recorder handle so restart can continue.");
                 _ = stopTask.ContinueWith(t =>
                 {
                     if (t.IsFaulted) Logger.Warn($"[Engine] Abandoned recorder stop faulted: {t.Exception?.GetBaseException().Message}");
