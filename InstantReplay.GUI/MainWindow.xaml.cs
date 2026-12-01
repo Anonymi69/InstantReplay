@@ -2041,10 +2041,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 MicCombo.Resources["ComboBoxForegroundSelected"] = missingBrush;
                 MicCombo.Resources["ComboBoxForegroundFocused"] = missingBrush;
                 MicCombo.Resources["TextFillColorPrimaryBrush"] = missingBrush;
-                MicCombo.Resources["ComboBoxItemForeground"] = missingBrush;
-                MicCombo.Resources["ComboBoxItemForegroundPointerOver"] = missingBrush;
-                MicCombo.Resources["ComboBoxItemForegroundPressed"] = missingBrush;
-                MicCombo.Resources["ComboBoxItemForegroundSelected"] = missingBrush;
             }
             catch { }
             try { MicCombo.IsEnabled = true; } catch { }
@@ -2758,6 +2754,26 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                     ok = false;
                     restartTimedOut = true;
                     Logger.Warn("Save changes: engine restart timed out after 15 seconds; continuing without waiting for it.");
+                    _ = restart.ContinueWith(t =>
+                    {
+                        bool doneOk = t.Status == TaskStatus.RanToCompletion && t.Result;
+                        if (t.IsFaulted) Logger.Error("Save changes: delayed restart failed", t.Exception!.GetBaseException());
+                        _dq.TryEnqueue(() =>
+                        {
+                            if (_isClosingForReal) return;
+                            SetRunningVisual(_engine.IsRunning);
+                            if (doneOk)
+                            {
+                                ShowInfoBar(InfoBarSeverity.Success, "Engine started",
+                                    "Your changes were saved and the capture engine started.");
+                            }
+                            else
+                            {
+                                ShowInfoBar(InfoBarSeverity.Error, "Engine failed to start",
+                                    "Your changes were saved, but the capture engine could not start with them. Check the debug log for details.");
+                            }
+                        });
+                    }, TaskScheduler.Default);
                 }
             }
 
@@ -2775,7 +2791,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             else if (restartTimedOut)
             {
                 ShowInfoBar(InfoBarSeverity.Warning, "Settings saved",
-                    "Your settings were saved, but restarting the capture engine took too long. Check the debug log for details.");
+                    "Your settings were saved, but restarting the capture engine is taking longer than usual. It will keep trying in the background.");
             }
             else
             {
