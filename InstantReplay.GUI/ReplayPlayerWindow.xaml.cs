@@ -10,6 +10,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using InstantReplay.GUI.Playback;
+using InstantReplay.Core;
 using InstantReplay.Models;
 using InstantReplay.Services;
 
@@ -60,6 +61,8 @@ public sealed partial class ReplayPlayerWindow : Wpf.Ui.Controls.FluentWindow
 
     private readonly MfPlayer _player = new();
     private readonly DispatcherTimer _pollTimer;
+    private RoutedEventHandler? _pendingOpenHandler;
+    private DispatcherTimer? _openTimeoutTimer;
     private bool _pendingOpen;
     private bool _updatingUi;
     private bool _seeking;
@@ -116,23 +119,41 @@ public sealed partial class ReplayPlayerWindow : Wpf.Ui.Controls.FluentWindow
         ReferenceEquals(Item, item) ||
         string.Equals(Item.VideoPath, item.VideoPath, StringComparison.OrdinalIgnoreCase);
 
-    public void Open()
+    public void Open() => _ = OpenAsync();
+
+    public async Task OpenAsync()
     {
         if (VideoHost.VideoHandle == IntPtr.Zero)
         {
-            _pendingOpen = true;
-            VideoHost.Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
-            {
-                if (!_pendingOpen) return;
-                _pendingOpen = false;
-                Open();
-            }));
+            WaitForVideoHandle();
             return;
         }
 
         if (!File.Exists(Item.VideoPath))
         {
             Fail("This replay no longer exists.");
+            return;
+        }
+
+        // Validate the clip off the dispatcher and with a hard timeout. Handing a
+        // truncated fMP4 to Media Foundation is what hangs the whole UI.
+        Task<bool> validation = Task.Run(() =>
+            Mp4DurationReader.TryReadSeconds(Item.VideoPath, out _, out bool usable) && usable);
+        Task finished = await Task.WhenAny(validation, Task.Delay(TimeSpan.FromSeconds(3)));
+        if (_closed) return;
+        if (finished != validation)
+        {
+            Fail("This replay could not be read. The file may be incomplete.");
+            return;
+        }
+
+        bool valid;
+        try { valid = await validation; }
+        catch { valid = false; }
+        if (!valid)
+        {
+            Logger.Warn($"[Player] Rejected invalid replay '{Item.VideoPath}'.");
+            Fail("This replay is incomplete or corrupt.");
             return;
         }
 
@@ -153,9 +174,46 @@ public sealed partial class ReplayPlayerWindow : Wpf.Ui.Controls.FluentWindow
         }
     }
 
+    private void WaitForVideoHandle()
+    {
+        if (_pendingOpen) return;
+        _pendingOpen = true;
+
+        _pendingOpenHandler = (_, _) => Dispatcher.BeginInvoke(new Action(async () =>
+        {
+            if (!_pendingOpen || _closed) return;
+            ClearPendingOpen();
+            await OpenAsync();
+        }));
+        VideoHost.Loaded += _pendingOpenHandler;
+
+        _openTimeoutTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _openTimeoutTimer.Tick += (_, _) =>
+        {
+            _openTimeoutTimer?.Stop();
+            if (!_pendingOpen || _closed) return;
+            ClearPendingOpen();
+            Fail("The video surface did not initialize in time.");
+        };
+        _openTimeoutTimer.Start();
+    }
+
+    private void ClearPendingOpen()
+    {
+        _pendingOpen = false;
+        if (_pendingOpenHandler != null)
+        {
+            VideoHost.Loaded -= _pendingOpenHandler;
+            _pendingOpenHandler = null;
+        }
+        _openTimeoutTimer?.Stop();
+        _openTimeoutTimer = null;
+    }
+
     public async Task CloseAndWaitAsync()
     {
         if (_closed) return;
+        ClearPendingOpen();
 
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         EventHandler onClosed = (_, _) => done.TrySetResult(true);
@@ -212,6 +270,7 @@ public sealed partial class ReplayPlayerWindow : Wpf.Ui.Controls.FluentWindow
     private void Window_Closed(object sender, EventArgs e)
     {
         _closed = true;
+        ClearPendingOpen();
         ReleaseMedia();
         _player.Dispose();
     }

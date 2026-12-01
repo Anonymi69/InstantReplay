@@ -1285,7 +1285,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 if (ReferenceEquals(_replayPlayer, player)) _replayPlayer = null;
             };
             player.Show();
-            player.Open();
+            await player.OpenAsync();
             player.Activate();
         }
         catch (Exception ex)

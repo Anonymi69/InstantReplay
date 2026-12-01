@@ -8,7 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using InstantReplay.GUI.Playback;
+using InstantReplay.Core;
 using InstantReplay.GUI.Helpers;
 using InstantReplay.Services;
 

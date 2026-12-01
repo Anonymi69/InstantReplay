@@ -627,16 +627,24 @@ namespace InstantReplay.Core
                 if (!_tracks.TryGetValue(trackId, out info))
                     info = new TrackInfo { Id = trackId, Timescale = 90000, HandlerType = string.Empty };
 
-                // Normalize to payload-relative offsets. ScreenRecorderLib commonly uses
-                // default-base-is-moof with data_offset relative to moof start; some writers
-                // use absolute base-data-offset. Storing payload start as BaseDataOffset and
-                // DataOffset as payload-relative keeps compaction/save math simple.
+                // Normalize offsets to payload-relative dataOffset. WriteFragment expects:
+                // base-data-offset present => BaseDataOffset=payload start, trun data_offset=relative payload offset
+                // default-base-is-moof      => BaseDataOffset=moof start, trun data_offset=moof+header+relative
+                // neither                   => BaseDataOffset=0, trun data_offset=absolute output offset
+                // Normalize to payload-relative dataOffset with an explicit base-data-offset.
+                // This avoids fragile flag combinations during compaction/save rewrites.
                 long payloadStart = moofOffset + moof.Length + mdatHeaderSize;
-                if ((tfhdFlags & TfhdDefaultBaseIsMoof) != 0)
-                    dataOffset -= checked((int)(moof.Length + mdatHeaderSize));
-                else if ((tfhdFlags & TfhdBaseDataOffsetPresent) != 0)
-                    dataOffset = checked((int)(baseOffset + dataOffset - payloadStart));
+                long resolvedBase;
+                if ((tfhdFlags & TfhdBaseDataOffsetPresent) != 0)
+                    resolvedBase = baseOffset;
+                else if ((tfhdFlags & TfhdDefaultBaseIsMoof) != 0)
+                    resolvedBase = moofOffset;
+                else
+                    resolvedBase = moofOffset; // ISO BMFF default
+
+                dataOffset = checked((int)(resolvedBase + dataOffset - payloadStart));
                 baseOffset = payloadStart;
+                tfhdFlags = (tfhdFlags | TfhdBaseDataOffsetPresent) & ~TfhdDefaultBaseIsMoof;
 
                 fragment.Tracks.Add(new TrackFragmentInfo
                 {

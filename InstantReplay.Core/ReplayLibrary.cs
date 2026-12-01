@@ -282,7 +282,7 @@ public sealed class ReplayLibrary
                 source);
         }, priority).ConfigureAwait(false);
 
-        return hasThumbnail;
+        return meta != null && hasThumbnail;
     }
 
     private static void TryRestoreLegacyThumbnail(ReplayItem item)
@@ -305,7 +305,13 @@ public sealed class ReplayLibrary
             {
                 var info = new FileInfo(item.VideoPath);
                 ShellVideoInfo video = ShellMedia.ReadVideoInfo(item.VideoPath);
-                return new MetaCache(video.Duration, video.Width, video.Height, video.Fps,
+                TimeSpan duration = video.Duration;
+                if (duration <= TimeSpan.Zero)
+                {
+                    double seconds = Mp4DurationReader.TryReadSeconds(item.VideoPath);
+                    if (seconds > 0) duration = TimeSpan.FromSeconds(seconds);
+                }
+                return new MetaCache(duration, video.Width, video.Height, video.Fps,
                     info.Length, info.LastWriteTimeUtc.Ticks);
             }
             catch (Exception ex)
@@ -494,7 +500,6 @@ internal static class ShellMedia
         public ushort Vt;
         public ushort Reserved1, Reserved2, Reserved3;
         public ulong Value;
-        public ulong Value2;
     }
 
     [ComImport, Guid("BCC18B79-BA16-442F-80C4-8A59C30C463B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

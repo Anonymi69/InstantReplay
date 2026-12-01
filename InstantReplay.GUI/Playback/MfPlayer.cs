@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using MediaFoundation;
 using MediaFoundation.EVR;
 using MediaFoundation.Misc;
+using InstantReplay.Core;
 
 namespace InstantReplay.GUI.Playback;
 
@@ -14,6 +16,8 @@ namespace InstantReplay.GUI.Playback;
 public sealed class MfPlayer : IDisposable
 {
     private const int MfVersion = 0x00020070;
+    private const int MaxEventsPerPoll = 64;
+    private const int MaxVideoServiceAttempts = 20;
     private static readonly FieldInfo? ConstVariantTypeField =
         typeof(ConstPropVariant).GetField("type", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? ConstInt64Field =
@@ -29,27 +33,35 @@ public sealed class MfPlayer : IDisposable
     private readonly List<object> _keepAlive = new();
 
     private long _durationTicks;
-    private bool _ended;
-    private bool _playing;
+    private volatile bool _ended;
+    private volatile bool _playing;
     private bool _muted;
     private float _volumeLevel = 1;
     private bool _disposed;
     private bool _mfEntered;
+    private int _videoServiceAttempts;
+    private bool _videoServiceDisabled;
 
     public event EventHandler? Ended;
     public event EventHandler<string>? Failed;
 
     public bool IsPlaying => _playing;
     public bool HasEnded => _ended;
-    public double DurationSeconds => _durationTicks / 10_000_000.0;
+
+    public double DurationSeconds
+    {
+        get { lock (_sync) return _durationTicks / 10_000_000.0; }
+    }
 
     public double PositionSeconds
     {
         get
         {
+            IMFPresentationClock? clock;
+            lock (_sync) clock = _clock;
             try
             {
-                if (_clock != null && _clock.GetTime(out long ticks).Succeeded() && ticks >= 0)
+                if (clock != null && clock.GetTime(out long ticks).Succeeded() && ticks >= 0)
                     return ticks / 10_000_000.0;
             }
             catch { }
@@ -59,16 +71,26 @@ public sealed class MfPlayer : IDisposable
 
     public void Open(string path, IntPtr videoHwnd)
     {
+        if (_disposed) throw new ObjectDisposedException(nameof(MfPlayer));
         if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Replay path is empty.", nameof(path));
         if (videoHwnd == IntPtr.Zero) throw new InvalidOperationException("Video render handle is not ready.");
 
+        string? error = null;
         lock (_sync)
         {
             ShutdownCore();
             try
             {
-                EnterMf();
-                _mfEntered = true;
+                if (!_mfEntered)
+                {
+                    EnterMf();
+                    _mfEntered = true;
+                }
+
+                // Reject truncated/garbage files before MF touches them. Corrupt MP4s
+                // can make source resolution or topology building hang indefinitely.
+                if (!Mp4DurationReader.TryReadSeconds(path, out _, out bool usable) || !usable)
+                    throw new InvalidOperationException("The replay file is incomplete or corrupt.");
 
                 MFExtern.MFCreateSourceResolver(out IMFSourceResolver resolver).Check("MFCreateSourceResolver");
                 _keepAlive.Add(resolver);
@@ -89,6 +111,8 @@ public sealed class MfPlayer : IDisposable
                 _durationTicks = durationResult.Succeeded() ? duration : 0;
                 if (_durationTicks <= 0)
                     _durationTicks = (long)(Mp4DurationReader.TryReadSeconds(path) * 10_000_000.0);
+                if (_durationTicks <= 0)
+                    throw new InvalidOperationException("The replay has no readable duration.");
 
                 pd.GetStreamDescriptorCount(out int streamCount).Check("GetStreamDescriptorCount");
 
@@ -148,7 +172,6 @@ public sealed class MfPlayer : IDisposable
                         out object volumeObject);
                     if (volumeResult.Succeeded())
                         _volume = volumeObject as IMFSimpleAudioVolume;
-
                     _volume?.SetMasterVolume(_volumeLevel);
                     _volume?.SetMute(_muted);
                 }
@@ -164,22 +187,23 @@ public sealed class MfPlayer : IDisposable
                 _ended = false;
                 session.Start(Guid.Empty, new ConstPropVariant()).Check("Start");
                 _playing = true;
+                _videoServiceAttempts = 0;
+                _videoServiceDisabled = false;
                 TryAcquireVideoDisplayControl();
             }
             catch (Exception ex)
             {
-                Failed?.Invoke(this, ex.Message);
+                error = ex.Message;
                 ShutdownCore();
             }
         }
+
+        if (error != null) Failed?.Invoke(this, error);
     }
 
     public bool VideoDisplayControlReady
     {
-        get
-        {
-            lock (_sync) return _videoDisplayControl != null;
-        }
+        get { lock (_sync) return _videoDisplayControl != null; }
     }
 
     /// <summary>
@@ -189,6 +213,7 @@ public sealed class MfPlayer : IDisposable
     public void ResizeVideo(int width, int height)
     {
         if (width <= 0 || height <= 0) return;
+        string? error = null;
         lock (_sync)
         {
             TryAcquireVideoDisplayControl();
@@ -202,14 +227,21 @@ public sealed class MfPlayer : IDisposable
             }
             catch (Exception ex)
             {
-                Failed?.Invoke(this, $"Video resize failed: {ex.Message}");
+                error = $"Video resize failed: {ex.Message}";
             }
         }
+        if (error != null) Failed?.Invoke(this, error);
     }
 
     private void TryAcquireVideoDisplayControl()
     {
-        if (_videoDisplayControl != null || _session == null) return;
+        if (_videoDisplayControl != null || _session == null || _videoServiceDisabled) return;
+        if (++_videoServiceAttempts > MaxVideoServiceAttempts)
+        {
+            _videoServiceDisabled = true;
+            return;
+        }
+
         try
         {
             HResult hr = MFExtern.MFGetService(_session, MFServices.MR_VIDEO_RENDER_SERVICE,
@@ -217,13 +249,12 @@ public sealed class MfPlayer : IDisposable
             if (!hr.Succeeded() || service is not IMFVideoDisplayControl displayControl) return;
 
             _videoDisplayControl = displayControl;
-            _keepAlive.Add(displayControl);
             displayControl.SetAspectRatioMode(MFVideoAspectRatioMode.PreservePicture);
             displayControl.SetRenderingPrefs(MFVideoRenderPrefs.AllowScaling | MFVideoRenderPrefs.DoNotRenderBorder);
         }
         catch
         {
-            // Renderer service may not be published until the topology has resolved; ResizeVideo retries.
+            // Renderer service may not be published until the topology has resolved.
         }
     }
 
@@ -247,34 +278,56 @@ public sealed class MfPlayer : IDisposable
 
     public void Poll()
     {
-        if (_session == null) return;
-        try
+        bool raiseEnded = false;
+        string? error = null;
+        lock (_sync)
         {
-            while (_session.GetEvent(MFEventFlag.NoWait, out IMFMediaEvent mediaEvent).Succeeded())
+            var session = _session;
+            if (session == null) return;
+            try
             {
-                mediaEvent.GetType(out MediaEventType eventType);
-                switch (eventType)
+                for (int i = 0; i < MaxEventsPerPoll; i++)
                 {
-                    case MediaEventType.MESessionEnded:
-                        _ended = true;
-                        _playing = false;
-                        Ended?.Invoke(this, EventArgs.Empty);
-                        break;
-                    case MediaEventType.MEError:
-                        if (mediaEvent.GetStatus(out HResult status).Succeeded())
-                            Failed?.Invoke(this, $"Media Foundation error: {status}");
-                        break;
+                    if (!session.GetEvent(MFEventFlag.NoWait, out IMFMediaEvent mediaEvent).Succeeded()) break;
+                    try
+                    {
+                        mediaEvent.GetType(out MediaEventType eventType);
+                        switch (eventType)
+                        {
+                            case MediaEventType.MESessionEnded:
+                                _ended = true;
+                                _playing = false;
+                                raiseEnded = true;
+                                break;
+                            case MediaEventType.MEError:
+                                if (mediaEvent.GetStatus(out HResult status).Succeeded())
+                                    error = $"Media Foundation error: {status}";
+                                _playing = false;
+                                _ended = true;
+                                break;
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseCom(mediaEvent);
+                    }
                 }
             }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                _playing = false;
+                _ended = true;
+            }
         }
-        catch (Exception ex)
-        {
-            Failed?.Invoke(this, ex.Message);
-        }
+
+        if (raiseEnded) Ended?.Invoke(this, EventArgs.Empty);
+        if (error != null) Failed?.Invoke(this, error);
     }
 
     public void TogglePlay()
     {
+        string? error = null;
         lock (_sync)
         {
             if (_session == null) return;
@@ -287,49 +340,59 @@ public sealed class MfPlayer : IDisposable
                 }
                 else
                 {
-                    if (_ended) _session.Start(Guid.Empty, new ConstPropVariant()).Check("Restart");
-                    else _session.Start(Guid.Empty, new ConstPropVariant()).Check("Resume");
+                    // Start from zero after end; a VT_EMPTY start resumes at the end.
+                    _session.Start(Guid.Empty, _ended ? CreateInt64Variant(0) : new ConstPropVariant())
+                        .Check(_ended ? "Restart" : "Resume");
                     _ended = false;
                     _playing = true;
                 }
             }
             catch (Exception ex)
             {
-                Failed?.Invoke(this, ex.Message);
+                error = ex.Message;
             }
         }
+        if (error != null) Failed?.Invoke(this, error);
     }
 
     public void Seek(double seconds)
     {
+        string? error = null;
         lock (_sync)
         {
             if (_session == null) return;
             double clamped = Math.Max(0, Math.Min(Math.Max(0, DurationSeconds), seconds));
+            bool wasPlaying = _playing;
             try
             {
                 long ticks = (long)(clamped * 10_000_000.0);
                 _session.Start(Guid.Empty, CreateInt64Variant(ticks)).Check("Seek");
+                if (!wasPlaying) _session.Pause().Check("Pause after seek");
                 _ended = false;
-                _playing = true;
+                _playing = wasPlaying;
             }
             catch (Exception ex)
             {
-                Failed?.Invoke(this, ex.Message);
+                error = ex.Message;
             }
         }
+        if (error != null) Failed?.Invoke(this, error);
     }
 
     public void SetVolume(float level)
     {
         _volumeLevel = Math.Min(1, Math.Max(0, level));
-        try { _volume?.SetMasterVolume(_volumeLevel); } catch { }
+        IMFSimpleAudioVolume? volume;
+        lock (_sync) volume = _volume;
+        try { volume?.SetMasterVolume(_volumeLevel); } catch { }
     }
 
     public void SetMuted(bool muted)
     {
         _muted = muted;
-        try { _volume?.SetMute(_muted); } catch { }
+        IMFSimpleAudioVolume? volume;
+        lock (_sync) volume = _volume;
+        try { volume?.SetMute(_muted); } catch { }
     }
 
     public void Shutdown()
@@ -342,36 +405,55 @@ public sealed class MfPlayer : IDisposable
         try { _session?.Stop(); } catch { }
         try { _session?.Close(); } catch { }
         try { _session?.Shutdown(); } catch { }
-        try { _clock = null; } catch { }
+
+        ReleaseCom(_session);
+        ReleaseCom(_clock);
+        ReleaseCom(_volume);
+        ReleaseCom(_videoDisplayControl);
+        _session = null;
+        _clock = null;
         _volume = null;
         _videoDisplayControl = null;
-        _session = null;
         _durationTicks = 0;
         _ended = false;
         _playing = false;
+        _videoServiceAttempts = 0;
+        _videoServiceDisabled = false;
 
         for (int i = _keepAlive.Count - 1; i >= 0; i--)
         {
+            object item = _keepAlive[i];
             try
             {
-                if (_keepAlive[i] is IMFMediaSource source) source.Shutdown();
-                else if (_keepAlive[i] is IMFActivate activate) activate.ShutdownObject();
+                if (item is IMFMediaSource source) source.Shutdown();
+                else if (item is IMFActivate activate) activate.ShutdownObject();
             }
             catch { }
+            ReleaseCom(item);
         }
         _keepAlive.Clear();
-        if (_mfEntered)
-        {
-            _mfEntered = false;
-            LeaveMf();
-        }
+    }
+
+    private static void ReleaseCom(object? comObject)
+    {
+        if (comObject == null) return;
+        try { Marshal.FinalReleaseComObject(comObject); }
+        catch { }
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        Shutdown();
+        lock (_sync)
+        {
+            ShutdownCore();
+            if (_mfEntered)
+            {
+                _mfEntered = false;
+                LeaveMf();
+            }
+        }
     }
 
     private static void EnterMf()

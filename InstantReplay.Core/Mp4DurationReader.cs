@@ -1,19 +1,31 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
-namespace InstantReplay.GUI.Playback;
+namespace InstantReplay.Core;
 
 /// <summary>
 /// Reads presentation duration from MP4 files, including fragmented MP4 recordings
 /// where the movie header duration is zero and the real length is the sum of
-/// sample durations in the track run boxes.
+/// sample durations in the track run boxes. Malformed/truncated files return false
+/// so playback can reject them before handing them to Media Foundation.
 /// </summary>
-internal static class Mp4DurationReader
+public static class Mp4DurationReader
 {
+    private const int MaxPayloadBytes = 8 * 1024 * 1024;
+
     public static double TryReadSeconds(string path)
     {
+        TryReadSeconds(path, out double seconds, out _);
+        return seconds;
+    }
+
+    public static bool TryReadSeconds(string path, out double seconds, out bool usable)
+    {
+        seconds = 0;
+        usable = false;
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
@@ -24,23 +36,43 @@ internal static class Mp4DurationReader
             long headerTicks = 0;
             var trackTimescales = new Dictionary<uint, uint>();
             var trackTicks = new Dictionary<uint, long>();
+            var defaultDurations = new Dictionary<uint, uint>();
+            bool hasMoov = false;
+            bool hasMoof = false;
 
-            foreach (var box in EnumerateBoxes(stream, 0, length))
+            var boxes = EnumerateBoxes(stream, 0, length).ToList();
+            foreach (var box in boxes)
             {
                 if (box.Type == "moov")
-                    ReadMovieBox(stream, box, ref movieTimescale, ref headerTicks, trackTimescales);
+                {
+                    hasMoov = true;
+                    ReadMovieBox(stream, box, ref movieTimescale, ref headerTicks,
+                        trackTimescales, defaultDurations);
+                }
                 else if (box.Type == "moof")
-                    ReadFragmentBox(stream, box, trackTicks);
+                {
+                    hasMoof = true;
+                    ReadFragmentBox(stream, box, trackTicks, defaultDurations);
+                }
             }
 
-            if (headerTicks > 0 && movieTimescale > 0)
-                return headerTicks / (double)movieTimescale;
+            double headerSeconds = headerTicks > 0 && movieTimescale > 0
+                ? headerTicks / (double)movieTimescale
+                : 0;
+            double fragmentSeconds = MaxTrackSeconds(trackTicks, trackTimescales, movieTimescale);
+            seconds = Math.Max(headerSeconds, fragmentSeconds);
 
-            return MaxTrackSeconds(trackTicks, trackTimescales, movieTimescale);
+            // A complete file should end exactly on a top-level box boundary. A truncated
+            // tail means the recorder was killed mid-write; MF often hangs on those files.
+            bool complete = boxes.Count > 0 && boxes[boxes.Count - 1].PayloadEnd == length;
+            usable = seconds > 0 && complete && (hasMoov || hasMoof);
+            return usable;
         }
         catch
         {
-            return 0;
+            seconds = 0;
+            usable = false;
+            return false;
         }
     }
 
@@ -62,7 +94,7 @@ internal static class Mp4DurationReader
     }
 
     private static void ReadMovieBox(FileStream stream, Box box, ref uint movieTimescale, ref long headerTicks,
-        Dictionary<uint, uint> trackTimescales)
+        Dictionary<uint, uint> trackTimescales, Dictionary<uint, uint> defaultDurations)
     {
         foreach (var child in EnumerateBoxes(stream, box.PayloadStart, box.PayloadEnd))
         {
@@ -78,6 +110,20 @@ internal static class Mp4DurationReader
                 {
                     if (movieTimescale == 0) movieTimescale = ReadUInt32(data, 20);
                     if (headerTicks == 0) headerTicks = (long)ReadUInt64(data, 24);
+                }
+            }
+            else if (child.Type == "mvex")
+            {
+                foreach (var mvexChild in EnumerateBoxes(stream, child.PayloadStart, child.PayloadEnd))
+                {
+                    if (mvexChild.Type != "trex") continue;
+                    byte[] data = ReadPayload(stream, mvexChild);
+                    // trex: version/flags, track_ID, default_sample_description_index,
+                    // default_sample_duration, ...
+                    if (data.Length < 16) continue;
+                    uint trackId = ReadUInt32(data, 4);
+                    uint duration = ReadUInt32(data, 12);
+                    if (trackId != 0 && duration != 0) defaultDurations[trackId] = duration;
                 }
             }
             else if (child.Type == "trak")
@@ -116,25 +162,39 @@ internal static class Mp4DurationReader
         }
     }
 
-    private static void ReadFragmentBox(FileStream stream, Box box, Dictionary<uint, long> trackTicks)
+    private static void ReadFragmentBox(FileStream stream, Box box, Dictionary<uint, long> trackTicks,
+        IReadOnlyDictionary<uint, uint> defaultDurations)
     {
         foreach (var child in EnumerateBoxes(stream, box.PayloadStart, box.PayloadEnd))
         {
             if (child.Type != "traf") continue;
 
             uint trackId = 0;
+            uint defaultDuration = 0;
             foreach (var trackChild in EnumerateBoxes(stream, child.PayloadStart, child.PayloadEnd))
             {
                 if (trackChild.Type == "tfhd")
                 {
                     byte[] data = ReadPayload(stream, trackChild);
-                    // tfhd payload starts with version + flags; track_ID follows it.
-                    if (data.Length >= 8) trackId = ReadUInt32(data, 4);
+                    // tfhd payload: version + flags (3 bytes), track_ID, optional fields.
+                    if (data.Length < 8) continue;
+                    trackId = ReadUInt32(data, 4);
+                    int flags = (data[1] << 16) | (data[2] << 8) | data[3];
+                    int offset = 8;
+                    if ((flags & 0x000001) != 0) offset += 8; // base-data-offset
+                    if ((flags & 0x000002) != 0) offset += 4; // sample-description-index
+                    if ((flags & 0x000008) != 0 && offset + 4 <= data.Length)
+                        defaultDuration = ReadUInt32(data, offset);
                 }
                 else if (trackChild.Type == "trun")
                 {
                     byte[] data = ReadPayload(stream, trackChild);
-                    long ticks = ReadTrackRunTicks(data);
+                    uint fallback = defaultDuration;
+                    if (fallback == 0 && trackId != 0 &&
+                        defaultDurations.TryGetValue(trackId, out uint trexDuration))
+                        fallback = trexDuration;
+
+                    long ticks = ReadTrackRunTicks(data, fallback);
                     if (ticks > 0)
                     {
                         trackTicks.TryGetValue(trackId, out long existing);
@@ -145,7 +205,7 @@ internal static class Mp4DurationReader
         }
     }
 
-    private static long ReadTrackRunTicks(byte[] data)
+    private static long ReadTrackRunTicks(byte[] data, uint defaultDuration)
     {
         if (data.Length < 8) return 0;
 
@@ -157,19 +217,37 @@ internal static class Mp4DurationReader
 
         if ((flags & 0x000001) != 0) offset += 4; // data_offset
         if ((flags & 0x000004) != 0) offset += 4; // first_sample_flags
+        if (offset > data.Length) return 0;
+
+        bool hasDuration = (flags & 0x000100) != 0;
+        if (!hasDuration && defaultDuration == 0) return 0;
+
+        int stride = 0;
+        if (hasDuration) stride += 4;
+        if ((flags & 0x000200) != 0) stride += 4; // sample_size
+        if ((flags & 0x000400) != 0) stride += 4; // sample_flags
+        if ((flags & 0x000800) != 0) stride += 4; // sample_composition_time_offset
+
+        // Bound the loop by the bytes actually present. A corrupt sample_count (up to
+        // 4 billion) must never be allowed to drive an unbounded read loop.
+        long availableSamples = stride > 0 ? (data.Length - offset) / stride : 0;
+        if (sampleCount > availableSamples) return 0;
+        int count = (int)sampleCount;
 
         long total = 0;
-        for (uint i = 0; i < sampleCount; i++)
+        for (int i = 0; i < count; i++)
         {
-            if ((flags & 0x000100) != 0)
+            uint duration = defaultDuration;
+            if (hasDuration)
             {
-                if (offset + 4 > data.Length) break;
-                total += ReadUInt32(data, offset);
+                duration = ReadUInt32(data, offset);
                 offset += 4;
             }
-            if ((flags & 0x000200) != 0) offset += 4; // sample_size
-            if ((flags & 0x000400) != 0) offset += 4; // sample_flags
-            if ((flags & 0x000800) != 0) offset += 4; // sample_composition_time_offset
+            if ((flags & 0x000200) != 0) offset += 4;
+            if ((flags & 0x000400) != 0) offset += 4;
+            if ((flags & 0x000800) != 0) offset += 4;
+            if (offset > data.Length) return 0;
+            total += duration;
         }
         return version == 0 || version == 1 ? total : 0;
     }
@@ -177,7 +255,7 @@ internal static class Mp4DurationReader
     private static byte[] ReadPayload(FileStream stream, Box box)
     {
         long length = box.PayloadEnd - box.PayloadStart;
-        if (length <= 0 || length > 1024 * 1024) return Array.Empty<byte>();
+        if (length <= 0 || length > MaxPayloadBytes) return Array.Empty<byte>();
         var data = new byte[(int)length];
         stream.Position = box.PayloadStart;
         int read = 0;
