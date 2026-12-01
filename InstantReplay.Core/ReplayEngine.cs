@@ -535,16 +535,29 @@ public sealed class ReplayEngine : IDisposable
 
         // ScreenRecorderLib.Stop/Dispose can block while its callback thread drains.
         // Never do that while holding _opLock: the UI polls status and starts saves
-        // through the same lock, so a slow dispose would freeze the window.
+        // through the same lock, so a slow dispose would freeze the window. Bound the
+        // wait so a wedged recorder cannot block restart/start forever.
         if (recorder != null)
         {
             Logger.Debug("[Engine] StopCore: stopping recorder.");
-            try { recorder.Stop(); }
-            catch (Exception ex) { Logger.Warn($"[Engine] Stop failed: {ex.Message}"); }
-            Logger.Debug("[Engine] StopCore: recorder stopped; disposing.");
-            try { recorder.Dispose(); }
-            catch { }
-            Logger.Debug("[Engine] StopCore: recorder disposed.");
+            Task stopTask = Task.Run(() =>
+            {
+                try { recorder.Stop(); }
+                catch (Exception ex) { Logger.Warn($"[Engine] Stop failed: {ex.Message}"); }
+                Logger.Debug("[Engine] StopCore: recorder stopped; disposing.");
+                try { recorder.Dispose(); }
+                catch { }
+                Logger.Debug("[Engine] StopCore: recorder disposed.");
+            });
+            if (!stopTask.Wait(TimeSpan.FromSeconds(10)))
+            {
+                Logger.Warn("[Engine] StopCore: recorder stop/dispose timed out after 10 seconds; abandoning recorder handle so restart can continue.");
+                _ = stopTask.ContinueWith(t =>
+                {
+                    if (t.IsFaulted) Logger.Warn($"[Engine] Abandoned recorder stop faulted: {t.Exception?.GetBaseException().Message}");
+                    else Logger.Debug("[Engine] Abandoned recorder stop eventually completed.");
+                }, TaskScheduler.Default);
+            }
         }
 
         if (ring != null) RetireStream(ring);
