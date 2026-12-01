@@ -627,10 +627,16 @@ namespace InstantReplay.Core
                 if (!_tracks.TryGetValue(trackId, out info))
                     info = new TrackInfo { Id = trackId, Timescale = 90000, HandlerType = string.Empty };
 
-                // The base offset stored by the recorder becomes stale when the ring is
-                // compacted and moved. Derive it from where this moof actually lives so
-                // saves and later compactions always read the right sample bytes.
-                baseOffset = moofOffset + moof.Length + mdatHeaderSize;
+                // Normalize to payload-relative offsets. ScreenRecorderLib commonly uses
+                // default-base-is-moof with data_offset relative to moof start; some writers
+                // use absolute base-data-offset. Storing payload start as BaseDataOffset and
+                // DataOffset as payload-relative keeps compaction/save math simple.
+                long payloadStart = moofOffset + moof.Length + mdatHeaderSize;
+                if ((tfhdFlags & TfhdDefaultBaseIsMoof) != 0)
+                    dataOffset -= checked((int)(moof.Length + mdatHeaderSize));
+                else if ((tfhdFlags & TfhdBaseDataOffsetPresent) != 0)
+                    dataOffset = checked((int)(baseOffset + dataOffset - payloadStart));
+                baseOffset = payloadStart;
 
                 fragment.Tracks.Add(new TrackFragmentInfo
                 {
