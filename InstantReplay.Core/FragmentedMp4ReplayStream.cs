@@ -265,6 +265,7 @@ namespace InstantReplay.Core
                 copy.Tracks.Add(new TrackFragmentInfo
                 {
                     TrackId = track.TrackId,
+                    TrafIndex = track.TrafIndex,
                     TfhdFlags = track.TfhdFlags,
                     TrunFlags = track.TrunFlags,
                     TrunVersion = track.TrunVersion,
@@ -547,16 +548,16 @@ namespace InstantReplay.Core
                 TrackInfos = _tracks.ToDictionary(p => p.Key, p => p.Value)
             };
 
+            int trafIndex = 0;
             foreach (var traf in children.Where(b => b.Type == "traf"))
             {
                 var tfhd = Mp4BoxReader.FindChild(moof, traf, "tfhd");
-                var trun = Mp4BoxReader.FindChild(moof, traf, "trun");
-                if (tfhd == null || trun == null) continue;
+                if (tfhd == null) { trafIndex++; continue; }
 
                 int tfhdFlags = (int)(ReadUInt32(moof, tfhd.Payload) & 0xFFFFFF);
                 uint trackId = ReadUInt32(moof, tfhd.Payload + 4);
                 long p = tfhd.Payload + 8;
-                long baseOffset = moofOffset + 8;
+                long baseOffset = moofOffset; // ISO default when no base flag is present
                 if ((tfhdFlags & TfhdBaseDataOffsetPresent) != 0)
                 {
                     baseOffset = (long)ReadUInt64(moof, p);
@@ -567,97 +568,116 @@ namespace InstantReplay.Core
                     baseOffset = moofOffset;
                 }
 
-                if ((tfhdFlags & 0x000002) != 0) p += 4;
+                if ((tfhdFlags & 0x000002) != 0) p += 4; // sample-description-index
                 uint defaultDuration = 0;
-                if ((tfhdFlags & TfhdDefaultSampleDurationPresent) != 0)
+                if ((tfhdFlags & TfhdDefaultSampleDurationPresent) != 0 && p + 4 <= moof.Length)
                 {
                     defaultDuration = ReadUInt32(moof, p);
                     p += 4;
                 }
 
-                int version = moof[trun.Payload];
-                int trunFlags = (int)(ReadUInt32(moof, trun.Payload) & 0xFFFFFF);
-                long q = trun.Payload + 4;
-                uint sampleCount = ReadUInt32(moof, q);
-                q += 4;
-                int dataOffset = 0;
-                if ((trunFlags & TrunDataOffsetPresent) != 0)
-                {
-                    dataOffset = ReadInt32(moof, q);
-                    q += 4;
-                }
-
-                uint firstSampleFlags = 0;
-                if ((trunFlags & TrunFirstSampleFlagsPresent) != 0)
-                {
-                    firstSampleFlags = ReadUInt32(moof, q);
-                    q += 4;
-                }
-
-                bool hasDuration = (trunFlags & TrunSampleDurationPresent) != 0;
-                bool hasSize = (trunFlags & TrunSampleSizePresent) != 0;
-                bool hasFlags = (trunFlags & TrunSampleFlagsPresent) != 0;
-                bool hasComposition = (trunFlags & TrunSampleCompositionOffsetPresent) != 0;
-
-                var samples = new List<SampleInfo>((int)sampleCount);
+                var samples = new List<SampleInfo>();
                 ulong durationSum = 0;
-                for (int i = 0; i < (int)sampleCount; i++)
+                int version = 0;
+                int trunFlags = 0;
+                int dataOffset = 0;
+
+                // Keep empty trafs too. ScreenRecorderLib can emit a video traf with tfhd
+                // but no trun; dropping it used to shift the audio track to index 0 and
+                // made saves copy no samples at all.
+                var trun = Mp4BoxReader.FindChild(moof, traf, "trun");
+                if (trun != null)
                 {
-                    uint duration = defaultDuration;
-                    uint size = 0;
-                    uint flags = i == 0 ? firstSampleFlags : 0;
-                    int composition = 0;
-
-                    if (hasDuration) { duration = ReadUInt32(moof, q); q += 4; }
-                    if (hasSize) { size = ReadUInt32(moof, q); q += 4; }
-                    if (hasFlags) { flags = ReadUInt32(moof, q); q += 4; }
-                    if (hasComposition) { composition = ReadInt32(moof, q); q += 4; }
-
-                    durationSum += duration;
-                    samples.Add(new SampleInfo
+                    version = moof[trun.Payload];
+                    trunFlags = (int)(ReadUInt32(moof, trun.Payload) & 0xFFFFFF);
+                    long q = trun.Payload + 4;
+                    uint sampleCount = ReadUInt32(moof, q);
+                    q += 4;
+                    if ((trunFlags & TrunDataOffsetPresent) != 0)
                     {
-                        Duration = duration,
-                        Size = size,
-                        Flags = flags,
-                        CompositionOffset = composition
-                    });
+                        dataOffset = ReadInt32(moof, q);
+                        q += 4;
+                    }
+
+                    uint firstSampleFlags = 0;
+                    if ((trunFlags & TrunFirstSampleFlagsPresent) != 0)
+                    {
+                        firstSampleFlags = ReadUInt32(moof, q);
+                        q += 4;
+                    }
+
+                    bool hasDuration = (trunFlags & TrunSampleDurationPresent) != 0;
+                    bool hasSize = (trunFlags & TrunSampleSizePresent) != 0;
+                    bool hasFlags = (trunFlags & TrunSampleFlagsPresent) != 0;
+                    bool hasComposition = (trunFlags & TrunSampleCompositionOffsetPresent) != 0;
+
+                    int stride = (hasDuration ? 4 : 0) + (hasSize ? 4 : 0) +
+                                 (hasFlags ? 4 : 0) + (hasComposition ? 4 : 0);
+                    long available = stride > 0 ? (moof.Length - q) / stride : 0;
+                    if (sampleCount > available) sampleCount = 0;
+
+                    for (int i = 0; i < (int)sampleCount; i++)
+                    {
+                        uint duration = defaultDuration;
+                        uint size = 0;
+                        uint flags = i == 0 ? firstSampleFlags : 0;
+                        int composition = 0;
+
+                        if (hasDuration) { duration = ReadUInt32(moof, q); q += 4; }
+                        if (hasSize) { size = ReadUInt32(moof, q); q += 4; }
+                        if (hasFlags) { flags = ReadUInt32(moof, q); q += 4; }
+                        if (hasComposition) { composition = ReadInt32(moof, q); q += 4; }
+
+                        durationSum += duration;
+                        samples.Add(new SampleInfo
+                        {
+                            Duration = duration,
+                            Size = size,
+                            Flags = flags,
+                            CompositionOffset = composition
+                        });
+                    }
                 }
 
                 TrackInfo info;
                 if (!_tracks.TryGetValue(trackId, out info))
                     info = new TrackInfo { Id = trackId, Timescale = 90000, HandlerType = string.Empty };
 
-                // Normalize offsets to payload-relative dataOffset. WriteFragment expects:
-                // base-data-offset present => BaseDataOffset=payload start, trun data_offset=relative payload offset
-                // default-base-is-moof      => BaseDataOffset=moof start, trun data_offset=moof+header+relative
-                // neither                   => BaseDataOffset=0, trun data_offset=absolute output offset
-                // Normalize to payload-relative dataOffset with an explicit base-data-offset.
-                // This avoids fragile flag combinations during compaction/save rewrites.
+                // Store offsets in the decomposition WriteFragment expects, without
+                // rewriting the source tfhd flags. Base offsets are rewritten in place.
                 long payloadStart = moofOffset + moof.Length + mdatHeaderSize;
-                long resolvedBase;
+                long storedBase;
+                int storedDataOffset;
                 if ((tfhdFlags & TfhdBaseDataOffsetPresent) != 0)
-                    resolvedBase = baseOffset;
+                {
+                    storedBase = payloadStart;
+                    storedDataOffset = checked((int)(baseOffset + dataOffset - payloadStart));
+                }
                 else if ((tfhdFlags & TfhdDefaultBaseIsMoof) != 0)
-                    resolvedBase = moofOffset;
+                {
+                    storedBase = moofOffset;
+                    storedDataOffset = dataOffset;
+                }
                 else
-                    resolvedBase = moofOffset; // ISO BMFF default
-
-                dataOffset = checked((int)(resolvedBase + dataOffset - payloadStart));
-                baseOffset = payloadStart;
-                tfhdFlags = (tfhdFlags | TfhdBaseDataOffsetPresent) & ~TfhdDefaultBaseIsMoof;
+                {
+                    storedBase = 0;
+                    storedDataOffset = checked((int)(baseOffset + dataOffset));
+                }
 
                 fragment.Tracks.Add(new TrackFragmentInfo
                 {
                     TrackId = trackId,
+                    TrafIndex = trafIndex,
                     TfhdFlags = tfhdFlags,
                     TrunFlags = trunFlags,
                     TrunVersion = version,
-                    BaseDataOffset = baseOffset,
-                    DataOffset = dataOffset,
+                    BaseDataOffset = storedBase,
+                    DataOffset = storedDataOffset,
                     Samples = samples,
                     Timescale = info.Timescale,
                     DurationSeconds = durationSum / (double)info.Timescale
                 });
+                trafIndex++;
             }
 
             return fragment;
@@ -1203,6 +1223,7 @@ namespace InstantReplay.Core
         private sealed class TrackFragmentInfo
         {
             public uint TrackId { get; set; }
+            public int TrafIndex { get; set; }
             public int TfhdFlags { get; set; }
             public int TrunFlags { get; set; }
             public int TrunVersion { get; set; }
